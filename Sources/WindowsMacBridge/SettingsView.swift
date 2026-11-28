@@ -239,6 +239,9 @@ struct SettingsView: View {
                         if controller.settings.usesHID {
                             Text(controller.hidStatus.state)
                             Text("Driver：\(controller.hidStatus.driverReady ? "Ready" : "尚未就緒")；接管鍵盤：\(controller.hidStatus.capturedDevices)")
+                            if !controller.hidUsesReceivingTap {
+                                explanation("目前只轉換已接管鍵盤的按鍵。Finder 檔案操作、Alt+F4、Win+E／I、Windows 截圖快捷鍵及滑鼠多選需要一般模式或不限鍵盤的 HID。")
+                            }
                             Button("輸入監控與 Driver 授權") { controller.settingsPage = .permissions }
                             Picker("鍵盤範圍", selection: Binding(get: { controller.settings.keyboardScope }, set: { controller.setKeyboardScope($0) })) {
                                 ForEach(KeyboardScope.allCases, id: \.self) { Text($0.title).tag($0) }
@@ -280,7 +283,7 @@ struct SettingsView: View {
                     Button("ABC") { controller.inputSources.select(.abc) }
                     Button("重新偵測") { controller.inputSources.rediscover() }
                 }.disabled(controller.sourceStatus.suspension != nil)
-                explanation("前兩個按鈕立即切換輸入法；「重新偵測」用於剛安裝唯音或新增 ABC 之後。Remote、VM、Game、Disabled 或暫停期間不切換；Secure Input 期間延後切換。")
+                explanation("前兩個按鈕立即切換輸入法；「重新偵測」用於剛安裝唯音或新增 ABC 之後。遠端、虛擬機、遊戲、停用規則或暫停期間不切換。使用密碼等安全輸入欄位時，請離開欄位後再切換。")
                 if let issue = controller.sourceStatus.issue { Text(issue).foregroundStyle(.orange).textSelection(.enabled) }
             }
             Section("暫停自動偵測") {
@@ -433,13 +436,13 @@ struct SettingsView: View {
                 explanation("這是目前前景 App 與實際套用的模式；Remote 表示按 App 規則穿透，不表示已確認遠端連線。開啟此設定視窗時，WindowsMacBridge 自己會保持穿透。")
                 LabeledContent("輸入方式", value: controller.settings.inputBackend.title)
                 LabeledContent("Event Tap", value: controller.status.tapActive ? "Active" : "Inactive")
-                LabeledContent("Finder Mode／右鍵擴充", value: "\(controller.settings.finderEnabled ? "啟用" : "關閉")／\(controller.finderExtensionEnabled ? "已核准" : "待核准")")
+                LabeledContent("Finder 檔案操作", value: controller.settings.finderEnabled ? "已設定啟用" : "關閉")
                 LabeledContent("文字游標／Alt+F4", value: "\(controller.settings.textNavigationEnabled ? "啟用" : "關閉")／\(controller.settings.altF4Enabled ? "啟用" : "關閉")")
                 LabeledContent("截圖 Event Tap", value: controller.screenshotStatus.tapActive ? "Active" : "Inactive")
                 LabeledContent("截圖最近結果", value: controller.screenshotStatus.lastResult)
                 Text(controller.screenshotLogPath).font(.caption).textSelection(.enabled)
                 if let issue = controller.screenshotStatus.issue { Text(issue).foregroundStyle(.orange) }
-                explanation("EventTap 模式要看到 Active 才能攔截快捷鍵。HID 模式不使用 EventTap，請回一般頁查看 Helper／Driver 與接管數。")
+                explanation("一般模式和不限鍵盤的 HID 都需要 Event Tap 處理接收端快捷鍵。可在一般設定查看進階背景元件、驅動程式和接管狀態。")
                 LabeledContent("Secure Input", value: controller.status.secureInput ? "ON — 已停止翻譯" : "OFF")
                 explanation("macOS 的密碼或安全輸入環境啟用時，程式尊重安全邊界並停止翻譯；離開後等待按鍵放開再恢復。")
                 LabeledContent("鍵盤範圍", value: controller.settings.keyboardScope.title)

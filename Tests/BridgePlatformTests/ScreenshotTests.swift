@@ -57,6 +57,25 @@ struct ScreenshotShortcutTests {
         }
     }
 
+    @Test func claimedScreenshotConsumesRepeatsAfterModifiersAndRecipientChange() throws {
+        var shortcut = ScreenshotShortcut()
+        let down = try nativeEvent(isDown: true)
+        down.setIntegerValueField(.eventTargetUnixProcessID, value: 17)
+        down.flags = [.maskAlternate, .maskShift]
+        #expect(shortcut.handle(type: .keyDown, event: down, foreground: 17, allowsCapture: true) == .capture)
+
+        let repeated = try nativeEvent(isDown: true)
+        repeated.setIntegerValueField(.eventTargetUnixProcessID, value: 0)
+        repeated.setIntegerValueField(.keyboardEventAutorepeat, value: 1)
+        repeated.flags = []
+        #expect(shortcut.handle(type: .keyDown, event: repeated, foreground: 18, allowsCapture: false) == .suppress)
+
+        let up = try nativeEvent(isDown: false)
+        up.flags = []
+        #expect(shortcut.handle(type: .keyUp, event: up, foreground: 18, allowsCapture: false) == .suppress)
+        #expect(shortcut.handle(type: .keyDown, event: repeated, foreground: 18, allowsCapture: false) == .passThrough)
+    }
+
     @Test func configuredPhysicalWindowsKeyDoesNotAcceptAltOrControl() throws {
         for selected in WindowsKeyModifier.allCases {
             var shortcut = ScreenshotShortcut(windowsKeyModifier: selected)

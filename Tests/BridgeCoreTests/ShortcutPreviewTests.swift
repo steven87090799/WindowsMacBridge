@@ -71,14 +71,16 @@ struct ShortcutPreviewTests {
         #expect(ShortcutPreview.evaluate(.init(keyCode: 17, modifiers: .control), configuration: browser).decision ==
             .rewrite(keyCode: 17, modifiers: .command, ruleID: "karabiner.42"))
     }
-    @Test func remotePreviewSharesBasicClipboardAndDoesNotDoubleTranslateCommand() {
+    @Test func remotePreviewTranslatesExplicitClipboardAndPreservesUnknownAutomaticInput() {
         var value = configuration()
         let chord = Shortcut(keyCode: 8, modifiers: .control)
         value.source = .remoteWindows
         #expect(ShortcutPreview.evaluate(chord, configuration: value).decision == .rewrite(keyCode: 8, modifiers: .command, ruleID: "windows.copy"))
-        for source: ShortcutPreviewSource in [.remoteMac,.remoteAutomatic] {
+        for source: ShortcutPreviewSource in [.remoteMac, .remoteAutomatic] {
             value.source = source
-            #expect(ShortcutPreview.evaluate(chord, configuration: value).decision == .rewrite(keyCode: 8, modifiers: .command, ruleID: "windows.copy"))
+            let expected: EventDecision = source == .remoteMac
+                ? .rewrite(keyCode: 8, modifiers: .command, ruleID: "windows.copy") : .passThrough
+            #expect(ShortcutPreview.evaluate(chord, configuration: value).decision == expected)
             #expect(ShortcutPreview.evaluate(.init(keyCode: 8, modifiers: .command), configuration: value).decision == .passThrough)
             #expect(ShortcutPreview.evaluate(.init(keyCode: 1, modifiers: .control), configuration: value).decision == .passThrough)
         }

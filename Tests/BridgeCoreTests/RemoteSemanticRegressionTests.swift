@@ -203,6 +203,19 @@ struct RemoteSemanticRegressionTests {
         edge(&r, side: .leftControl, key: 59, flags: .control, down: true)
         #expect(r.process(.init(.down, keyCode: 8, modifiers: .control), evidence: evidence, now: 74).decision != .passThrough)
     }
+    @Test func freshRemoteDownAfterLeaseExpiryDoesNotRequireTheMissingKeyUp() {
+        var r = router()
+        edge(&r, side: .leftControl, key: 59, flags: .control, down: true)
+        let copy = EventDecision.rewrite(keyCode: 8, modifiers: .command, ruleID: "windows.copy")
+        #expect(r.process(.init(.down, keyCode: 8, modifiers: .control), evidence: evidence, now: 10).decision == copy)
+        var releases = [UInt16]()
+        r.expire(at: 71) { key, _, _ in releases.append(key) }
+        #expect(releases == [8] && r.nextExpiry == nil)
+        edge(&r, side: .leftControl, key: 59, flags: [], down: false)
+        edge(&r, side: .leftControl, key: 59, flags: .control, down: true)
+        #expect(r.process(.init(.down, keyCode: 8, modifiers: .control), evidence: evidence, now: 72).decision == copy)
+        #expect(r.process(.init(.up, keyCode: 8, modifiers: .control), evidence: evidence, now: 73).decision == copy)
+    }
     @Test func boundedSourceStormCannotCreateUnboundedLedgersOrInbox() {
         let inbox = InputProducerInbox()
         for pid: Int32 in 1...10_000 { inbox.observe(pid) }

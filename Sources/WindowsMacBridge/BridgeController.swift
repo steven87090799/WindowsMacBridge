@@ -133,17 +133,25 @@ import IOKit.hid
     private var debugUntil: Date?
     var onStatusChange: (() -> Void)?
 
+    var hidUsesReceivingTap: Bool {
+        settings.usesHID && BackendCapabilities.eventTap.supports(
+            settings.effectiveKeyboardScope, preferences: settings.effectiveDeviceInputs)
+    }
+    private var receivingTapReady: Bool { status.tapActive && status.fault == nil }
     var isOperating: Bool {
         guard !terminating, settings.enabled, !paused, !status.emergencyPaused, permissions.keyboardControlGranted, permissions.listening,
               sessionActive, !status.secureInput, !status.manualPassThrough else { return false }
-        if settings.usesHID { return hidStatus.permissions && hidStatus.driverReady && hidStatus.capturedDevices > 0 }
+        if settings.usesHID {
+            return hidStatus.permissions && hidStatus.driverReady && hidStatus.capturedDevices > 0 &&
+                (!hidUsesReceivingTap || receivingTapReady)
+        }
         return status.tapActive && status.fault == nil && status.backendIssue == nil && !status.awaitingNeutral
     }
     var paused: Bool { pausedUntilRestart || (pauseUntil.map { $0 > Date() } ?? false) }
     var summary: String {
         if terminating { return "正在還原鍵盤並結束；請放開所有按鍵" }
         // Reopening the App does not resume recovery; only the explicit install action does.
-        if settings.isAdvancedModeEnabled && installationRecoveryPending { return "背景元件更新中斷；請在進階設定按「安裝進階背景元件」完成復原。" }
+        if settings.isAdvancedModeEnabled && installationRecoveryPending { return "背景元件更新中斷。請在進階設定執行「安裝進階背景元件」並依復原提示操作。" }
         if let configurationError { return configurationError }
         if !settings.enabled { return "已停用" }
         if paused || status.emergencyPaused { return "已暫停" }
@@ -156,6 +164,7 @@ import IOKit.hid
             if hidStatus.manualPassThrough { return "右 Option+P 穿透：ON" }
             if hidStatus.capturedDevices == 0 { return hidStatus.state }
             if !context.mode.allowsTranslation { return context.mode.title }
+            if hidUsesReceivingTap && !receivingTapReady { return status.fault ?? "HID 已接管；接收端快捷鍵攔截尚未啟用。" }
             return "Windows HID Mode：ON（\(hidStatus.capturedDevices) 個裝置）"
         }
         if status.manualPassThrough { return "右 Option+P 穿透：ON" }
@@ -312,6 +321,7 @@ import IOKit.hid
         // Restoring a pending lease during quit must not re-enable the HID backend.
         macBookKeyboard.onChange = nil
         macBookKeyboard.stop()
+        engine.observeActiveWindow(processID: 0)
         engine.stop()
         hidSlot.onOwnershipChange = nil
         hidSlot.stopAll()
@@ -361,7 +371,7 @@ import IOKit.hid
             screenshot.verifyAndRepair(reason: "鍵盤控制／輸入監控權限變更")
         }
         if previousPassThrough != status.manualPassThrough {
-            inputSources.updateProtection(sourceSuspension(for: context))
+            publish()
         }
         if let until = pauseUntil, until <= Date() { resume() }
         if let until = debugUntil, until <= Date() { setDiagnostics(false) }
@@ -570,6 +580,8 @@ import IOKit.hid
         input.nativeRestorePending = macBookKeyboardStatus.restorePending || macBookKeyboardStatus.awaitingNeutral
         let previous = policy.current
         let snapshot = policy.transition(input)
+        let observesWindow = snapshot.permitsShortcuts && settings.altF4Enabled && context.mode.allowsTranslation
+        engine.observeActiveWindow(processID: observesWindow ? context.processID : 0)
         remoteRegistry.configure(active: snapshot.permitsShortcuts, preferences: settings.remoteSources)
         calibration.refresh(policy: snapshot, producers: remoteRegistry.snapshot.producers)
         synchronizeCalibrationStatus()
@@ -882,6 +894,7 @@ import IOKit.hid
     func resume() {
         // The explicit restart is the user's confirmation after an unacknowledged HID stop.
         hidSlot.clearUnconfirmedRelease()
+        engine.observeActiveWindow(processID: 0)
         pauseUntil = nil; pausedUntilRestart = false; status.emergencyPaused = false
         restartToken &+= 1; publish(); onStatusChange?()
     }

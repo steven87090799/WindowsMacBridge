@@ -16,9 +16,11 @@ DMG 拖入 Applications → 一般模式 → 權限頁逐項核准輔助功能�
 
 所有測試統一 Option＝Win、Command＝Alt；新安裝、舊版 Command 設定遷移、規則預覽、一般模式與 HID 分別核對。測 Option+E／L 以及已啟用的 Option+R／I／Tab；Command+E／R／I／L 不得誤用為 Win 動作，Command+Shift+S 不得觸發 Windows 框選截圖，Ctrl+Shift+S 仍是另存新檔。Command+Tab／F4 與 Command+左右鍵各測按住、重複與先放修飾鍵，避免殘留 Command。
 
-Terminal 與 IDE 也測 Ctrl+S／Z／Y／F／T／W、Ctrl+Arrow、Home／End、Alt+Tab／Alt+F4 與截圖，確認套用完整 Windows 相容規則。各 App 是否提供對應命令另行記錄，不以送出 Command 快捷鍵當作功能成功。兩套輸入後端都須驗收。
+Terminal 與 IDE 也測 Ctrl+S／Z／Y／F／T／W、Ctrl+Arrow、Home／End、Alt+Tab／Alt+F4 與截圖。Terminal 另在可丟棄的 shell 工作階段確認 Ctrl+D 仍可送出 EOF，不會分割窗格。各 App 是否提供對應命令另行記錄，不以送出 Command 快捷鍵當作功能成功。兩套輸入後端都須驗收。
 
 TextEdit、Safari 各測 Ctrl+A/C/X/V/Z/Y/F/S/P、Ctrl+Tab、Ctrl+Shift+Tab、Ctrl+T/W／Shift+T、Ctrl+Arrow／Shift+Arrow、Home/End/Delete。先複製後按住 Ctrl 再 Tab，確認仍是分頁切換，沒有殘留 Command。左右 Ctrl／Shift／Alt 重疊，字母先放／修飾鍵先放各測一次。按住 Ctrl 在兩個普通 App 來回，重復 Ctrl+C；進入 Remote、Pause、Secure Input、session鎖定後放開鍵，回來新快捷鍵恢復。不要關閉系統的真正安全輸入。
+
+使用不限鍵盤的 HID 時，按右 Option+P 開啟穿透，確認放開按鍵後 Ctrl+C 保留原始 Ctrl。再切回 Windows 模式確認翻譯恢復。限制鍵盤範圍或設定一把原生 Mac 鍵盤後，確認其餘 Windows 鍵盤仍能在 Finder 搜尋和開分頁。
 
 一般模式無法可靠按鍵盤 ID 分流；若另接第二把測試，兩把同按相同按鍵時記錄 aggregate flags 的限制。使用者實際環境是 Mac mini 外接＋MacBook 內建，雙機按下一節。
 
@@ -28,11 +30,13 @@ TextEdit、Safari 各測 Ctrl+A/C/X/V/Z/Y/F/S/P、Ctrl+Tab、Ctrl+Shift+Tab、Ct
 
 ## 3. Finder 與窗口
 
-兩個測試文件：Ctrl+X→進新目錄→Ctrl+V，應該移動一次，clipboard改變／超過5分鐘不能繼續舊move。F2改名、Delete垃圾桶。文件名文字編輯中的Delete應刪字，未知焦點不盲刪。Shift+Delete確認取消不刪除；確認刪除只用可丟棄文件。Alt+F4只關當前窗口，保留未儲存對話，不退出整個App。一般App亮度鍵不能變Enter。打開多目錄檢查Finder延遲；沒有全磁碟 FinderSync 監控，但流暢度仍須實測。
+兩個測試文件：Ctrl+X→進新目錄→Ctrl+V，應該移動一次，clipboard改變／超過5分鐘不能繼續舊move。F2 改名、F3 搜尋、Delete／Ctrl+D 移到垃圾桶。文件名文字編輯中的 Delete 應刪字，未知焦點不盲刪。Shift+Delete確認取消不刪除；確認刪除只用可丟棄文件。Alt+F4只關當前窗口，保留未儲存對話，不退出整個App。一般App亮度鍵不能變Enter。打開多目錄檢查Finder延遲；沒有全磁碟 FinderSync 監控，但流暢度仍須實測。
 
 ## 4. 截圖與記憶體
 
 Shift+Option+S（Win+Shift+S）／PrintScreen 框選、Command+PrintScreen（Alt+PrintScreen）當前窗口、Option+PrintScreen（Win+PrintScreen）全屏存檔，完成選區後直接 Ctrl+V／Cmd+V，不應等待系統縮圖消失或貼上上一份內容。CmdShift3 全屏、CmdShift4 選區也走自製預覽與複製；暫停或關閉後恢復系統原生行為。以可丟棄文字設置測試剪貼簿，再截產生的測試圖片確認貼上是新圖，記錄擷取完成到可貼上的時間。
+
+在可丟棄的文字編輯視窗中，按 Shift+Option+S 起始框選後，先放修飾鍵、繼續按住 S。應只啟動一次框選，前景文字欄不得收到重複的 S。
 
 複製成功後右下角應有 320×248 自製預覽，標示「截圖已複製」、貼上提示與關閉按鈕，圖片完整依比例顯示。檢查寬／高／小圖、亮／暗模式與多螢幕邊緣；macOS 26+ 且 SDK 支援時採 Liquid Glass，舊版毛玻璃，減少透明度／高對比下文字與操作仍清楚。預設 5 秒消失，移入時保留，移出重新計時。點圖開啟 App 內的圖片預覽，視窗應置中並取得焦點；連續截圖最多一個縮圖與一個圖片預覽視窗。這些快捷鍵不應另顯示 macOS 浮動縮圖。
 
@@ -58,7 +62,7 @@ ABC與唯音各測組字、選字、Enter／Backspace／Shift／CapsLock，再�
 
 守護開啟後預設維持唯音繁體。用系統選單切成 ABC，應在設定延遲後回到唯音；切換本機 App、喚醒或重新啟動後仍應回到守護目標。用本 App 的 ABC 按鈕或唯音／ABC 快捷鍵選英文，應維持 ABC，並在重新啟動後保留此明確目標；本 App 選回唯音後，系統切英文應再次被修正。舊版記錄的「保留來源」不能當作明確英文選擇。
 
-暫停偵測、Bridge Pause、Remote／VM／Game／Disabled、非作用中 session 與 Secure Input 期間不得自動切換；解除後應恢復目標，不把期間的 ABC 當作新目標。另測 Secure Input 期間按本 App 切換快捷鍵，離開密碼欄位後才完成切換。多個工具同時控制來源時，仍須觀察有界重試與衝突冷卻，確認沒有反覆切換迴圈。
+暫停偵測、Bridge Pause、Remote／VM／Game／Disabled、非作用中 session 與 Secure Input 期間不得自動切換；解除後應恢復目標，不把期間的 ABC 當作新目標。另測 Secure Input 期間按本 App 切換快捷鍵沒有切換，離開密碼欄位後再按可正常切換。多個工具同時控制來源時，仍須觀察有界重試與衝突冷卻，確認沒有反覆切換迴圈。
 
 ## 8. 資源／封裝
 

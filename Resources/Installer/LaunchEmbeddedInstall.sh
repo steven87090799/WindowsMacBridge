@@ -10,9 +10,13 @@ bridge_finish_setup() {
     local bridge_result=$?
     trap - EXIT
     if [[ "$bridge_result" != 0 ]]; then
-        /usr/bin/osascript - "$bridge_log" <<'APPLESCRIPT' || true
+        local bridge_message='背景元件準備失敗。請保留這份安裝記錄以確認原因：'
+        if /usr/bin/grep -Fq WMB_MANUAL_RECOVERY_REQUIRED "$bridge_log"; then
+            bridge_message='更新留下無法安全自動復原的狀態。請保留這份安裝記錄與記錄中的備份，交由管理員檢查。請勿刪除復原檔或移除背景元件：'
+        fi
+        /usr/bin/osascript - "$bridge_message" "$bridge_log" <<'APPLESCRIPT' || true
 on run arguments
-    display alert "背景元件安裝尚未完成" message ("背景元件準備失敗。請保留這份安裝記錄以確認原因：" & item 1 of arguments) as critical
+    display alert "背景元件安裝尚未完成" message (item 1 of arguments & linefeed & item 2 of arguments) as critical
 end run
 APPLESCRIPT
         # Auto-install must not reopen after Cancel and repeat authentication.

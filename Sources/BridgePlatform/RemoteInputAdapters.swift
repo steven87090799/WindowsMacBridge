@@ -319,7 +319,8 @@ public struct RemoteSourceStatus: Equatable, Identifiable, Sendable {
                      independentFlags: adapter.independentFlags, kind: adapter.kind)
     }
     private func publish() {
-        snapshot = .init(producers: entries.map(\.producer))
+        snapshot = .init(producers: entries.map(\.producer),
+                         observedProducerPIDs: Set(entries.lazy.filter(\.observed).map(\.identity.pid)))
         statuses = entries.filter { $0.adapter.kind == .remote }.map { e in
             .init(identity: e.identity.stableID, displayName: e.identity.signingID.isEmpty ? URL(fileURLWithPath: e.identity.path).lastPathComponent : e.identity.signingID,
                   processID: e.identity.pid, session: e.identity.birth, transport: e.producer.transport,

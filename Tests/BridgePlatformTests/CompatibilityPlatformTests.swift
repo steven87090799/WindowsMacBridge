@@ -20,9 +20,19 @@ struct CompatibilityPlatformTests {
         #expect(registry.mode(for: "com.microsoft.VSCodeInsiders", overrides: [:]) == .ide)
         #expect(registry.mode(for: "dev.warp.Warp-Preview", overrides: [:]) == .terminal)
     }
+    @Test func onlyKnownChromeRemoteDesktopWebAppDefaultsToGuestPassThrough() throws {
+        let registry = try ApplicationRegistry()
+        let client = "com.google.Chrome.app.cmkncekebbebpfilplodngbpllndjkfo"
+        #expect(registry.mode(for: client, overrides: [:]) == .remoteWindows)
+        #expect(registry.mode(for: client, overrides: [client: .macOS]) == .macOS)
+        #expect(registry.mode(for: "com.google.Chrome.app.other", executablePath:
+            "/Applications/Chrome 遠端桌面.app/Contents/MacOS/app_mode_loader", overrides: [:]) == .macOS)
+        #expect(registry.mode(for: "com.google.Chrome", overrides: [:]) == .macOS)
+    }
     @Test func browserDetectionIsSpecific() throws {
         let registry = try ApplicationRegistry()
         for id in ["com.apple.Safari", "com.apple.SafariTechnologyPreview", "com.google.Chrome", "company.thebrowser.Browser",
+                   "com.google.Chrome.beta", "com.google.Chrome.dev", "com.google.Chrome.canary",
                    "org.mozilla.firefox", "com.microsoft.edgemac", "com.brave.Browser"] {
             #expect(registry.isBrowser(id))
         }

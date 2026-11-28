@@ -1,4 +1,4 @@
-/// Input-thread confined, fixed 16 streams; source state never touches physical HID state.
+/// Input-thread confined, fixed 16 streams for remote and Universal Control sources.
 public struct RemoteSourceRouter: Sendable {
     private struct Stream: Sendable {
         var producer: RemoteProducer
@@ -53,7 +53,8 @@ public struct RemoteSourceRouter: Sendable {
                 stream.frame.invalidate(); stream.frame = SourceWorkGate()
                 // A changed source session also invalidates detached AX/screenshot work immediately.
                 if replacement != stream.producer { stream.producer.work.invalidate() }
-                guard let replacement else { slots[i] = nil; continue }
+                guard let replacement, replacement.session == stream.producer.session,
+                      replacement.kind == stream.producer.kind else { slots[i] = nil; continue }
                 stream.producer = replacement
                 configure(&stream.processor, producer: replacement, config: configuration, preservingModifiers: preserve)
                 slots[i] = stream
@@ -71,8 +72,11 @@ public struct RemoteSourceRouter: Sendable {
     private func configure(_ processor: inout KeyboardEventProcessor, producer: RemoteProducer, config: SourceTranslationConfiguration,
                            preservingModifiers: Bool = false) {
         var context = config.context
-        if producer.semantics == .macOS || producer.semantics == .alreadyTranslated { context.clipboardOnly = true }
-        processor.configure(context: context, enabled: config.enabled,
+        if producer.kind != .universalControl, producer.semantics == .macOS || producer.semantics == .alreadyTranslated {
+            context.clipboardOnly = true
+        }
+        processor.configure(context: context, enabled: config.enabled &&
+                                (producer.kind != .universalControl || config.universalControlEnabled),
                             layoutSupported: config.layoutSupported, controlsEnabled: false,
                             finderEnabled: config.finderEnabled, finderPermanentDeleteEnabled: config.finderPermanentDeleteEnabled,
                             textNavigationEnabled: config.textNavigationEnabled, altF4Enabled: config.altF4Enabled,
@@ -89,15 +93,34 @@ public struct RemoteSourceRouter: Sendable {
                   slots[i]!.processor.activePressCount > 0 || !slots[i]!.processor.modifiers.aggregate.isEmpty || slots[i]!.appSwitchHeld else { continue }
             slots[i]!.processor.drainTranslatedReleases(release)
             if slots[i]!.appSwitchHeld { release(slots[i]!.appSwitchKey, [], configuration.context.processID); slots[i]!.appSwitchHeld = false }
-            slots[i]!.processor.invalidate(); slots[i]!.frame.invalidate(); slots[i]!.frame = SourceWorkGate()
+            slots[i]!.processor.expireRemoteSource()
+            slots[i]!.frame.invalidate(); slots[i]!.frame = SourceWorkGate()
+            slots[i]!.fresh = true
             slots[i]!.lastEventAt = now
         }
     }
     public mutating func process(_ original: KeyboardEvent, evidence: InputOriginEvidence, now: Double = 0) -> RoutedInputDecision {
-        guard case .remote(let producerIndex) = snapshot.classify(evidence, physicalBackend: .deviceHID) else { return .init() }
+        let producerIndex: Int
+        switch snapshot.classify(evidence, physicalBackend: .deviceHID) {
+        case .remote(let index): producerIndex = index
+        case .universalControl:
+            guard let index = snapshot.producers.firstIndex(where: { $0.processID == evidence.processID }) else { return .init() }
+            producerIndex = index
+        default: return .init()
+        }
         let producer = snapshot.producers[producerIndex]
         guard producer.work.isCurrentWithoutWaiting else { return .init() }
         let existing = slots.firstIndex { $0?.producer == producer && $0?.stateID == evidence.stateID }
+        let universalControl = producer.kind == .universalControl
+        if existing == nil {
+            // Unknown automatic sources are visible for calibration but never
+            // occupy a translation stream or infer Windows clipboard shortcuts.
+            if universalControl {
+                guard configuration.enabled && configuration.universalControlEnabled else { return .init() }
+            } else if producer.semantics == .automatic && !Self.allowsAutomaticWindowsRules(producer) {
+                return .init()
+            }
+        }
         guard let index = existing ?? availableSlot() else { return .init() }
         if existing == nil {
             // A completed stream must not permanently occupy capacity. Revoke
@@ -105,18 +128,25 @@ public struct RemoteSourceRouter: Sendable {
             slots[index]?.frame.invalidate()
             var stream = Stream(producer: producer, stateID: evidence.stateID)
             configure(&stream.processor, producer: producer, config: configuration)
+            if universalControl {
+                // UC reports its own flags and does not borrow physical keyboard
+                // modifier history, even when its first event arrives mid-chord.
+                stream.processor.reconcileNeutralHardware()
+                stream.fresh = false
+            }
             slots[index] = stream
         }
         var event = original
+        let independentFlags = producer.independentFlags || universalControl
         slots[index]!.lastEventAt = now
-        if event.phase == .flagsChanged, let side = event.modifierSide {
+        if !universalControl, event.phase == .flagsChanged, let side = event.modifierSide {
             // Trusted source-local flags describe state and can repeat. Only
             // generic mixed-source transports need the historical edge fallback.
             let groupPresent = event.modifiers.contains(side.group)
             let down = event.modifierDown ?? (groupPresent &&
-                (producer.independentFlags || !slots[index]!.processor.modifiers.isDown(side)))
+                (independentFlags || !slots[index]!.processor.modifiers.isDown(side)))
             event.modifierDown = down
-            if !producer.independentFlags {
+            if !independentFlags {
                 var ownFlags = slots[index]!.processor.modifiers.aggregate
                 if down { ownFlags.insert(side.group) }
                 else if !slots[index]!.processor.modifiers.isDown(side.peer) { ownFlags.remove(side.group) }
@@ -125,37 +155,21 @@ public struct RemoteSourceRouter: Sendable {
             if slots[index]!.fresh && down && event.modifiers.subtracting(.fn) == side.group {
                 slots[index]!.processor.reconcileNeutralHardware(); slots[index]!.fresh = false
             }
-        } else if producer.independentFlags {
+        } else if !universalControl, independentFlags {
             slots[index]!.processor.reconcileIndependentSourceFlags(event.modifiers)
-        } else {
+        } else if !universalControl {
             // Aggregate CG flags may include local/other sources. An explicit generic
             // override trusts this PID's modifier edges, never another keyboard's flags.
             event.modifiers = slots[index]!.processor.modifiers.aggregate
         }
-        switch producer.semantics {
-        case .windows: event.allowsTranslation = true
-        case .macOS, .alreadyTranslated:
-            event.allowsTranslation = ClipboardShortcutPolicy.isClipboardInput(key: event.keyCode, modifiers: event.modifiers)
-        case .automatic:
-            // These Google-host chords have no native Mac shortcut meaning. Keep
-            // ordinary Command shortcuts (and all Apple VNC Command input) native.
-            let googleWindowsOnly = producer.confidence == .known && producer.transport == .googleRemoteDesktop &&
-                event.modifiers == .command && (event.keyCode == 118 || event.keyCode == 105)
-            // Raw Control and supported Option/Win chords may use Windows rules.
-            // Already-Command shortcuts and Option text navigation remain native.
-            // Apple's signed Screen Sharing host is a known incoming producer on the
-            // receiving Mac. Give its raw Control chords the same Windows rules as
-            // Google's host without requiring a per-Mac calibration setting.
-            event.allowsTranslation = googleWindowsOnly || ClipboardShortcutPolicy.isClipboardInput(key: event.keyCode, modifiers: event.modifiers) ||
-                producer.confidence == .known &&
-                (producer.transport == .googleRemoteDesktop || producer.transport == .vnc) &&
-                (!event.modifiers.contains(.command) && (event.modifiers.contains(.control) || event.modifiers.subtracting(.shift).isEmpty ||
-                 RuleEngine.system.match(keyCode: event.keyCode, modifiers: event.modifiers) != nil ||
-                 RuleEngine.systemExtras.match(keyCode: event.keyCode, modifiers: event.modifiers) != nil ||
-                 WindowsScreenshotShortcuts.match(key: event.keyCode, modifiers: event.modifiers,
-                    windowsKey: .option, printScreen: configuration.printScreen) != nil))
+        if !universalControl {
+            event.allowsTranslation = event.allowsTranslation && allowsTranslation(event, from: producer)
         }
-        var decision = slots[index]!.processor.process(event)
+        if universalControl, slots[index]!.fresh, event.phase == .flagsChanged, let side = event.modifierSide,
+           event.modifierDown == true, event.modifiers.subtracting(.fn) == side.group {
+            slots[index]!.processor.reconcileNeutralHardware(); slots[index]!.fresh = false
+        }
+        var decision = universalControl ? slots[index]!.processor.processIndependentSource(event) : slots[index]!.processor.process(event)
         processedCount &+= 1
         if event.phase == .down && !event.isRepeat {
             if case .rewrite = decision { translatedCount &+= 1 }
@@ -181,11 +195,40 @@ public struct RemoteSourceRouter: Sendable {
         return .init(decision, validity: .init(origin: producer.work, frame: slots[index]!.frame,
                                               producerProcessID: producer.processID, producerSession: producer.session))
     }
+    private static func allowsAutomaticWindowsRules(_ producer: RemoteProducer) -> Bool {
+        producer.confidence == .known &&
+            (producer.transport == .googleRemoteDesktop || producer.transport == .vnc)
+    }
+    private func allowsTranslation(_ event: KeyboardEvent, from producer: RemoteProducer) -> Bool {
+        switch producer.semantics {
+        case .windows: return true
+        case .macOS, .alreadyTranslated:
+            return ClipboardShortcutPolicy.isClipboardInput(key: event.keyCode, modifiers: event.modifiers)
+        case .automatic:
+            guard Self.allowsAutomaticWindowsRules(producer) else { return false }
+            // These Google-host chords have no native Mac shortcut meaning. Keep
+            // ordinary Command shortcuts (and all Apple VNC Command input) native.
+            let googleWindowsOnly = producer.transport == .googleRemoteDesktop &&
+                event.modifiers == .command && (event.keyCode == 118 || event.keyCode == 105)
+            // Raw Control and supported Option/Win chords may use Windows rules.
+            // Already-Command shortcuts and Option text navigation remain native.
+            // Apple's signed Screen Sharing host is a known incoming producer on the
+            // receiving Mac. Give its raw Control chords the same Windows rules as
+            // Google's host without requiring a per-Mac calibration setting.
+            return googleWindowsOnly || ClipboardShortcutPolicy.isClipboardInput(key: event.keyCode, modifiers: event.modifiers) ||
+                (!event.modifiers.contains(.command) && (event.modifiers.contains(.control) || event.modifiers.subtracting(.shift).isEmpty ||
+                 RuleEngine.system.match(keyCode: event.keyCode, modifiers: event.modifiers) != nil ||
+                 RuleEngine.systemExtras.match(keyCode: event.keyCode, modifiers: event.modifiers) != nil ||
+                 WindowsScreenshotShortcuts.match(key: event.keyCode, modifiers: event.modifiers,
+                    windowsKey: .option, printScreen: configuration.printScreen) != nil))
+        }
+    }
     private func availableSlot() -> Int? {
         var oldest: Int?
         for i in slots.indices {
             guard let stream = slots[i] else { return i }
-            // Never sacrifice a held key, modifier, switcher or release tombstone.
+            // Live presses and policy-transition tombstones hold a stream until
+            // release. Once it expires, the stream can be reused.
             guard stream.processor.activePressCount == 0, stream.processor.modifiers.aggregate.isEmpty,
                   !stream.appSwitchHeld else { continue }
             if oldest == nil || stream.lastEventAt < slots[oldest!]!.lastEventAt { oldest = i }

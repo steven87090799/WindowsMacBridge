@@ -55,7 +55,7 @@ struct LocalClipboardShortcutTests {
         var p = processor(.terminal)
         _ = p.process(.init(.flagsChanged, keyCode: 59, modifiers: .control,
             modifierSide: .leftControl, modifierDown: true))
-        for (key, ruleID): (UInt16, String) in [(2,"karabiner.47"),(6,"windows.undo"),(15,"karabiner.45"),(37,"karabiner.44"),(13,"karabiner.25"),(1,"windows.save")] {
+        for (key, ruleID): (UInt16, String) in [(6,"windows.undo"),(15,"karabiner.45"),(37,"karabiner.44"),(13,"karabiner.25"),(1,"windows.save")] {
             let expected = EventDecision.rewrite(keyCode: key, modifiers: .command, ruleID: ruleID)
             #expect(p.process(.init(.down, keyCode: key, modifiers: .control)) == expected)
             #expect(p.process(.init(.up, keyCode: key, modifiers: .control)) == expected)
@@ -110,9 +110,15 @@ struct LocalClipboardShortcutTests {
         var e = HIDTranslationEngine(); _ = e.register(1)
         e.configure(context: .init(processID: 17, mode: .terminal), layoutSupported: true, finderEnabled: false)
         _ = e.observe(device: 1, page: 7, usage: 0xe0, down: true)
+        let d: UInt16 = 7
+        #expect(e.observe(device: 1, page: 7, usage: d, down: true) == nil)
+        var out = HIDOutput()
+        let renderedEOF = e.render(into: &out)
+        #expect(renderedEOF && out.modifiers == 1 && out.keyCount == 1 && out.keys[0] == d)
+        _ = e.observe(device: 1, page: 7, usage: d, down: false)
         _ = e.observe(device: 1, page: 7, usage: 0xe1, down: true)
         _ = e.observe(device: 1, page: 7, usage: 6, down: true)
-        var out = HIDOutput(); let rendered = e.render(into: &out)
+        let rendered = e.render(into: &out)
         #expect(rendered && out.modifiers == 1 && out.keys[0] == 6)
         _ = e.observe(device: 1, page: 7, usage: 6, down: false)
         let released = e.render(into: &out)
@@ -123,11 +129,15 @@ struct LocalClipboardShortcutTests {
         for mode: ApplicationMode in [.terminal, .ide] {
             var p = processor(mode)
             p.reconcileIndependentSourceFlags(.control)
-            for (key, ruleID): (UInt16, String) in [(2,"karabiner.47"),(6,"windows.undo"),(15,"karabiner.45"),(37,"karabiner.44"),(13,"karabiner.25"),(1,"windows.save")] {
+            for (key, ruleID): (UInt16, String) in [(6,"windows.undo"),(15,"karabiner.45"),(37,"karabiner.44"),(13,"karabiner.25"),(1,"windows.save")] {
                 let expected = EventDecision.rewrite(keyCode: key, modifiers: .command, ruleID: ruleID)
                 #expect(p.process(.init(.down, keyCode: key, modifiers: .control)) == expected)
                 #expect(p.process(.init(.up, keyCode: key, modifiers: .control)) == expected)
             }
+            let controlD: EventDecision = mode == .terminal ? .passThrough :
+                .rewrite(keyCode: 2, modifiers: .command, ruleID: "karabiner.47")
+            #expect(p.process(.init(.down, keyCode: 2, modifiers: .control)) == controlD)
+            #expect(p.process(.init(.up, keyCode: 2, modifiers: .control)) == controlD)
             var forwarded = KeyboardEvent(.down, keyCode: 8, modifiers: .control)
             forwarded.allowsTranslation = false
             #expect(p.process(forwarded) == .passThrough)

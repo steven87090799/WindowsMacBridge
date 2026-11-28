@@ -236,13 +236,14 @@ final class DeviceCapture {
     private func removed(_ hid: IOHIDDevice) {
         guard let i = devices.firstIndex(where: { $0.hid == hid }) else { return }
         let device = devices[i]
-        if device.hasPointing { flushPointing() }
+        let ownedPointing = device.seized && device.hasPointing
+        if ownedPointing { flushPointing() }
         devices.remove(at: i); engine.disconnect(device.id)
         pointing.disconnect(device.id)
         if device.seized || device.observed { IOHIDDeviceClose(hid, device.seized ? IOOptionBits(kIOHIDOptionsTypeSeizeDevice) : 0) }
         IOHIDDeviceUnscheduleFromRunLoop(hid, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
         if devices.contains(where: { $0.seized }) { sendOutput() }
-        if device.hasPointing { flushPointing(force: true) }
+        if ownedPointing { flushPointing(force: true) }
         execute(lifecycle.deviceRemoved(remainingCaptured: devices.contains(where: { $0.seized })))
         tick()
     }

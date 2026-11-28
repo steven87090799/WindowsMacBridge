@@ -27,6 +27,9 @@ public enum WindowsShortcutExtensions {
     public static let finder = [
         rule("finder.find", 3, .control, 3, .command),
         rule("finder.search", 14, .control, 3, .command),
+        rule("finder.searchF3", 99, [], 3, .command),
+        ShortcutRule(id: "finder.deleteCtrlD", input: .init(keyCode: 2, modifiers: .control),
+            output: .init(keyCode: 51, modifiers: .command), action: .finder(.trash)),
         rule("finder.newTab", 17, .control, 17, .command),
         rule("finder.closeTab", 118, .control, 13, .command),
         rule("finder.getInfo", 36, .command, 34, .command),
@@ -59,6 +62,13 @@ public enum WindowsShortcutExtensions {
         rule("browser.reloadIgnoringCache", 96, .shift, 15, [.command, .shift]),
         rule("browser.homePage", 115, .command, 4, [.command, .shift])
     ]
+    private static let searchWeb = [
+        rule("browser.searchCtrlK", 40, .control, 3, [.command, .option]),
+        rule("browser.searchCtrlE", 14, .control, 3, [.command, .option])
+    ]
+    private static let chrome = chromium + searchWeb + [
+        rule("browser.inspector", 8, [.control, .shift], 8, [.command, .option])
+    ]
     private static let firefox = [
         rule("browser.history", 4, .control, 4, [.command, .shift]),
         rule("browser.downloads", 38, .control, 38, .command),
@@ -83,7 +93,7 @@ public enum WindowsShortcutExtensions {
         let inputs = Set(overrides.map(\.input))
         return base.filter { !inputs.contains($0.input) } + overrides
     }
-    private static let edge = overriding(chromium, with: [
+    private static let edge = overriding(chromium + searchWeb, with: [
         rule("browser.downloads", 38, .control, 37, [.command, .option])
     ])
     private static let opera = overriding(chromium, with: [
@@ -100,11 +110,12 @@ public enum WindowsShortcutExtensions {
         rule("browser.reloadIgnoringCacheCtrlR", 15, [.control, .shift], 15, [.command, .option]),
         rule("browser.reloadIgnoringCache", 96, .shift, 15, [.command, .option])
     ]
-    public static let browserKeys = Set((browserCommon + chromium + firefox + safari + edge + opera + vivaldi).map { $0.input.keyCode })
+    public static let browserKeys = Set((browserCommon + chrome + firefox + safari + edge + opera + vivaldi).map { $0.input.keyCode })
     private static let generalTable = try! RuleEngine(rules: general)
     private static let finderTable = try! RuleEngine(rules: finder)
     private static let commonTable = try! RuleEngine(rules: browserCommon)
     private static let chromiumTable = try! RuleEngine(rules: chromium)
+    private static let chromeTable = try! RuleEngine(rules: chrome)
     private static let firefoxTable = try! RuleEngine(rules: firefox)
     private static let safariTable = try! RuleEngine(rules: safari)
     private static let edgeTable = try! RuleEngine(rules: edge)
@@ -113,7 +124,7 @@ public enum WindowsShortcutExtensions {
 
     public static func prepare() {
         _ = generalTable; _ = finderTable; _ = commonTable
-        _ = chromiumTable; _ = firefoxTable; _ = safariTable
+        _ = chromiumTable; _ = chromeTable; _ = firefoxTable; _ = safariTable
         _ = edgeTable; _ = operaTable; _ = vivaldiTable
     }
     public static func generalRule(key: UInt16, modifiers: Modifiers, context: ApplicationContext) -> ShortcutRule? {
@@ -142,11 +153,18 @@ public enum WindowsShortcutExtensions {
             family = edgeTable
         case "com.operasoftware.Opera": family = operaTable
         case "com.vivaldi.Vivaldi": family = vivaldiTable
-        case "com.google.Chrome", "com.google.Chrome.canary", "com.brave.Browser", "company.thebrowser.Browser":
-            family = chromiumTable
+        case "com.google.Chrome", "com.google.Chrome.beta", "com.google.Chrome.dev", "com.google.Chrome.canary": family = chromeTable
+        case "com.brave.Browser", "company.thebrowser.Browser": family = chromiumTable
         default: family = nil
         }
         return family?.match(keyCode: key, modifiers: modifiers) ?? commonTable.match(keyCode: key, modifiers: modifiers)
+    }
+
+    static func legacyBrowserRule(key: UInt16, modifiers: Modifiers, context: ApplicationContext) -> ShortcutRule? {
+        guard context.isBrowser || context.mode == .terminal || context.mode == .ide else { return nil }
+        // The bookmark rule would replace the shell's Ctrl+D with the terminal's split-pane shortcut.
+        if context.mode == .terminal && key == 2 && modifiers == .control { return nil }
+        return RuleEngine.browserCommandAlt.match(keyCode: key, modifiers: modifiers)
     }
 }
 

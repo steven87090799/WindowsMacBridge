@@ -84,12 +84,51 @@ struct InputSourceRoutingTests {
         #expect(releases == 1)
     }
     @Test func unknownAndGenericAutomaticInputNeverGuessesWindowsSemantics() {
+        for (transport, confidence): (RemoteTransport, InputConfidence) in [(.generic, .unknown), (.vnc, .likely)] {
+            var router = RemoteSourceRouter()
+            let source = RemoteProducer(processID: 55, identity: "test.generic", session: 1, revision: 1,
+                                        transport: transport, confidence: confidence)
+            router.update(.init(producers: [source]), configuration: config)
+            for pid: Int32 in [55, 66] {
+                let evidence = InputOriginEvidence(processID: pid, stateID: 0)
+                _ = router.process(.init(.flagsChanged, keyCode: 59, modifiers: .control,
+                    modifierSide: .leftControl, modifierDown: true), evidence: evidence)
+                let down = router.process(.init(.down, keyCode: 8, modifiers: .control), evidence: evidence)
+                #expect(down.decision == .passThrough && down.validity == nil)
+                #expect(router.process(.init(.up, keyCode: 8, modifiers: .control), evidence: evidence).decision == .passThrough)
+            }
+            #expect(router.nextExpiry == nil)
+        }
+    }
+    @Test func universalControlCannotConsumeLocalPressesAndCanBeGatedIndependently() {
+        var c = config
+        c.universalControlEnabled = true
+        let uc = RemoteProducer(processID: 11, identity: "com.apple.universalcontrol", session: 1, revision: 1,
+                                transport: .generic, confidence: .known, kind: .universalControl)
+        let routing = InputRoutingSnapshot(producers: [uc, producer()])
+        let incoming = InputOriginEvidence(processID: 11, stateID: 0)
         var router = RemoteSourceRouter()
-        let generic = RemoteProducer(processID: 55, identity: "test.generic", session: 1, revision: 1,
-                                     transport: .generic, confidence: .unknown)
-        router.update(.init(producers: [generic]), configuration: config)
-        #expect(router.process(.init(.down, keyCode: 8, modifiers: .control), evidence: .init(processID: 55, stateID: 0)).decision == .passThrough)
-        #expect(router.process(.init(.down, keyCode: 8, modifiers: .control), evidence: .init(processID: 66, stateID: 0)).decision == .passThrough)
+        router.update(routing, configuration: c)
+        var local = KeyboardEventProcessor()
+        local.configure(context: c.context, enabled: true, layoutSupported: true)
+        local.reconcileNeutralHardware()
+        _ = local.process(.init(.flagsChanged, keyCode: 59, modifiers: .control, modifierSide: .leftControl, modifierDown: true))
+        let copy = EventDecision.rewrite(keyCode: 8, modifiers: .command, ruleID: "windows.copy")
+        #expect(local.process(.init(.down, keyCode: 8, modifiers: .control)) == copy)
+        #expect(router.process(.init(.down, keyCode: 8), evidence: incoming).decision == .passThrough)
+        #expect(router.process(.init(.up, keyCode: 8), evidence: incoming).decision == .passThrough)
+        #expect(local.process(.init(.up, keyCode: 8, modifiers: .control)) == copy)
+        let ucCopy = router.process(.init(.down, keyCode: 8, modifiers: .control), evidence: incoming)
+        #expect(ucCopy.decision == copy && ucCopy.validity?.producerProcessID == 11)
+        _ = router.process(.init(.up, keyCode: 8, modifiers: .control), evidence: incoming)
+        c.universalControlEnabled = false
+        router.update(routing, configuration: c)
+        #expect(ucCopy.validity?.isCurrent == false)
+        #expect(router.process(.init(.down, keyCode: 8, modifiers: .control), evidence: incoming).decision == .passThrough)
+        let remote = InputOriginEvidence(processID: 42, stateID: 0)
+        _ = router.process(.init(.flagsChanged, keyCode: 59, modifiers: .control,
+            modifierSide: .leftControl, modifierDown: true), evidence: remote)
+        #expect(router.process(.init(.down, keyCode: 8, modifiers: .control), evidence: remote).decision == copy)
     }
     @Test func remoteNativeAltTabAndScreenshotsAreExplicitWindowsSemantics() {
         var router = RemoteSourceRouter(); var c = config

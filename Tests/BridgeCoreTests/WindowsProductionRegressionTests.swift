@@ -92,6 +92,30 @@ struct WindowsProductionRegressionTests {
             .rewrite(keyCode: 38, modifiers: [.command, .shift], ruleID: "browser.downloads"))
     }
 
+    @Test func chromeChannelsShareBrowserRules() {
+        for bundle in ["com.google.Chrome", "com.google.Chrome.beta", "com.google.Chrome.dev", "com.google.Chrome.canary"] {
+            #expect(decision(4, .control, in: bundle) == .rewrite(keyCode: 16, modifiers: .command, ruleID: "browser.history"))
+            #expect(decision(40, .control, in: bundle) == .rewrite(keyCode: 3, modifiers: [.command, .option], ruleID: "browser.searchCtrlK"))
+        }
+    }
+
+    @Test func finderControlDUsesFocusCheckedTrashOnlyWithFinderRulesOn() {
+        let app = context("com.apple.finder")
+        for enabled in [true, false] {
+            var processor = KeyboardEventProcessor()
+            processor.configure(context: app, enabled: true, layoutSupported: true, finderEnabled: enabled)
+            processor.reconcileNeutralHardware(); processor.reconcileIndependentSourceFlags(.control)
+            let down: EventDecision = enabled ? .action(.finder(.trash), ruleID: "finder.deleteCtrlD") : .passThrough
+            #expect(processor.process(.init(.down, keyCode: 2, modifiers: .control)) == down)
+            #expect(processor.process(.init(.up, keyCode: 2, modifiers: .control)) == (enabled ? .suppress : .passThrough))
+
+            var hid = HIDTranslationEngine(); _ = hid.register(1)
+            hid.configure(context: app, layoutSupported: true, finderEnabled: enabled)
+            _ = hid.observe(device: 1, page: 7, usage: 0xe0, down: true)
+            #expect(hid.observe(device: 1, page: 7, usage: 7, down: true) == (enabled ? .finder(.trash) : nil))
+        }
+    }
+
     @Test func operaAndVivaldiDoNotInheritConflictingChromeBindings() {
         for (key, flags, output, outputFlags, id): (UInt16, Modifiers, UInt16, Modifiers, String) in [
             (38, .control, 38, .command, "browser.downloads"),
