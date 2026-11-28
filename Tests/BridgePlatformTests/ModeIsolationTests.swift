@@ -31,6 +31,24 @@ import BridgePlatform
         input.backend = .eventTap; input.hidReleasePending = false
         #expect(policy.transition(input).permitsInput)
     }
+    @Test func hidPassThroughKeepsTheReceivingTapAliveWithTranslationGated() {
+        var coordinator = RuntimePolicyCoordinator()
+        var policyInput = RuntimePolicyInput()
+        policyInput.backend = .deviceHID
+        policyInput.shortcutEnabled = true
+        policyInput.manualPassThrough = true
+        var configuration = EngineConfiguration()
+        configuration.physicalBackend = .deviceHID
+        configuration.runtimePolicy = coordinator.transition(policyInput)
+        configuration.enabled = true
+        #expect(configuration.needsEventTap && !configuration.hostAllowsTranslation)
+        configuration.physicalBackend = .eventTap
+        #expect(configuration.hostAllowsTranslation)
+        configuration.physicalBackend = .deviceHID
+        policyInput.manualPassThrough = false
+        configuration.runtimePolicy = coordinator.transition(policyInput)
+        #expect(configuration.hostAllowsTranslation)
+    }
     @Test func pauseWhileRestoringFnKeepsOnlyTheReleaseObservationAlive() {
         var config = EngineConfiguration()
         config.enabled = false; config.nativeMappingAwaitingNeutral = true

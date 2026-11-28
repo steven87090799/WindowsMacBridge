@@ -12,6 +12,7 @@ public struct KeyboardEventProcessor: Sendable {
         var releaseDrained = false
     }
     private var presses = [Press?](repeating: nil, count: 128)
+    private var expiredRemotePresses: (low: UInt64, high: UInt64) = (0, 0)
     private var context = ApplicationContext()
     private var enabled = false
     private var layoutSupported = false
@@ -136,6 +137,19 @@ public struct KeyboardEventProcessor: Sendable {
         }
     }
 
+    /// The old remote press can still send a late repeat or up, but no longer
+    /// owns the key when the same source starts a fresh, non-repeating press.
+    mutating func expireRemoteSource() {
+        for index in presses.indices {
+            guard let press = presses[index], press.rule != nil || press.suppress else { continue }
+            let bit = UInt64(1) << (index % 64)
+            if index < 64 { expiredRemotePresses.low |= bit }
+            else { expiredRemotePresses.high |= bit }
+        }
+        reconcileNeutralHardware()
+        invalidate()
+    }
+
     /// Called outside the callback after a HID state probe finds every supported key released.
     public mutating func reconcileNeutralHardware() {
         if pressCount > 0 { for i in presses.indices { presses[i] = nil } }
@@ -188,6 +202,13 @@ public struct KeyboardEventProcessor: Sendable {
         }
         guard event.keyCode < 128 else { return .passThrough }
         let index = Int(event.keyCode)
+        let expiredBit = UInt64(1) << (index % 64)
+        if (index < 64 ? expiredRemotePresses.low : expiredRemotePresses.high) & expiredBit != 0 {
+            if event.isRepeat && event.phase == .down { return .suppress }
+            if index < 64 { expiredRemotePresses.low &= ~expiredBit }
+            else { expiredRemotePresses.high &= ~expiredBit }
+            if event.phase == .up { return .suppress }
+        }
 
         // Pairing takes precedence over new policy decisions, including pause.
         if let press = presses[index] {
@@ -319,9 +340,7 @@ public struct KeyboardEventProcessor: Sendable {
             return localRule(event)
         }
         if let extra = WindowsShortcutExtensions.browserRule(key: event.keyCode, modifiers: event.modifiers, context: context) { return extra }
-        let browserRules = RuleEngine.browserCommandAlt
-        if context.isBrowser || context.mode == .terminal || context.mode == .ide,
-           let browser = browserRules.match(keyCode: event.keyCode, modifiers: event.modifiers) {
+        if let browser = WindowsShortcutExtensions.legacyBrowserRule(key: event.keyCode, modifiers: event.modifiers, context: context) {
             return browser
         }
         return localRule(event)

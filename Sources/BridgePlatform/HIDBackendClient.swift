@@ -384,10 +384,10 @@ private final class HIDConnectionLifetime: @unchecked Sendable {
             next.interruptionHandler = next.invalidationHandler
             lifetime.active = lease; next.resume()
         }
-        // Legacy per-device translation cannot authorize source-side AX/Clipboard work.
-        // Preserve the requested UI policy; restrict only the capture worker's capabilities.
+        // Per-device translation can emit keyboard equivalents, including Finder's
+        // search and tabs. App actions still require verified receiving-side input.
         var captureConfiguration = configuration
-        captureConfiguration.finderEnabled = false; captureConfiguration.finderPermanentDeleteEnabled = false
+        captureConfiguration.finderPermanentDeleteEnabled = false
         captureConfiguration.altF4Enabled = false; captureConfiguration.finderBrightnessEnterEnabled = false
         captureConfiguration.screenshotEnabled = false
         captureConfiguration.winSettingsEnabled = false

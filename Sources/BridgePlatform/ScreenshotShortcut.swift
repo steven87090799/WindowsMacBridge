@@ -22,7 +22,7 @@ public struct ScreenshotShortcut: Sendable {
     mutating func handle(type: CGEventType, event: CGEvent, foreground: Int32,
                          allowsCapture: Bool) -> ScreenshotDecision {
         var allowed = allowsCapture
-        if type == .keyDown {
+        if type == .keyDown && event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
             let kind = WindowsScreenshotShortcuts.match(
                 key: UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode)),
                 modifiers: InputEngine.modifiers(event.flags),
@@ -40,17 +40,18 @@ public struct ScreenshotShortcut: Sendable {
         // Event taps may be recreated in either order after permission/session recovery.
         guard !EventRewriter.isGeneratedByBridge(event) else { return .passThrough }
         guard type == .keyDown || type == .keyUp else { return .passThrough }
-        if type == .keyDown && !allowsCapture { return .passThrough }
         let flags = event.flags
         return handle(keyCode: UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode)),
                       isDown: type == .keyDown,
                       isRepeat: event.getIntegerValueField(.keyboardEventAutorepeat) != 0,
                       command: flags.contains(.maskCommand), shift: flags.contains(.maskShift),
-                      option: flags.contains(.maskAlternate), control: flags.contains(.maskControl))
+                      option: flags.contains(.maskAlternate), control: flags.contains(.maskControl),
+                      allowsCapture: allowsCapture)
     }
 
     public mutating func handle(keyCode: UInt16, isDown: Bool, isRepeat: Bool,
-                                command: Bool, shift: Bool, option: Bool, control: Bool) -> ScreenshotDecision {
+                                command: Bool, shift: Bool, option: Bool, control: Bool,
+                                allowsCapture: Bool = true) -> ScreenshotDecision {
         guard Self.supports(keyCode) else { return .passThrough }
         let bit: UInt8 = keyCode == Self.keyCode ? 1 : 2
         if !isDown {
@@ -58,13 +59,13 @@ public struct ScreenshotShortcut: Sendable {
             pressed &= ~bit
             return .suppress
         }
-        if pressed & bit != 0 && isRepeat { return .suppress }
+        if isRepeat { return pressed & bit != 0 ? .suppress : .passThrough }
         // A non-repeat down after a lost key-up starts a fresh chord.
         pressed &= ~bit
         var flags: Modifiers = []
         if command { flags.insert(.command) }; if option { flags.insert(.option) }
         if shift { flags.insert(.shift) }; if control { flags.insert(.control) }
-        guard !isRepeat, let kind = WindowsScreenshotShortcuts.match(key: keyCode, modifiers: flags,
+        guard allowsCapture, let kind = WindowsScreenshotShortcuts.match(key: keyCode, modifiers: flags,
             windowsKey: windowsKeyModifier, printScreen: printScreenBehavior) else { return .passThrough }
         captureKind = kind
         pressed |= bit

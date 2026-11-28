@@ -50,15 +50,62 @@ bridge_owned_app_identity() {
 bridge_retire_owned() {
     # Durable intent precedes the rename. A killed helper/installer must not
     # leave a quarantined object eligible for a later recovery's cleanup.
-    printf 'WMB-RETIRE-UNCONFIRMED\n' > "$bridge_stage/retirement.unconfirmed" || {
-        bridge_preserve_stage=1; return 1; }
+    local bridge_intent bridge_relative="${2#"$bridge_stage/"}"
+    bridge_intent="$(/usr/bin/mktemp "$bridge_stage/.retirement.XXXXXX")" || { bridge_preserve_stage=1; return 1; }
+    printf 'WMB-RETIRE-2\n%s\n%s\n' "$bridge_relative" "$3" > "$bridge_intent" &&
+        /bin/mv "$bridge_intent" "$bridge_stage/retirement.unconfirmed" || { bridge_preserve_stage=1; return 1; }
     /bin/sync
     if ! "$bridge_payload/WindowsMacBridge.app/Contents/MacOS/WindowsMacBridge" --retire-owned "$1" "$2" "$3"; then
         bridge_preserve_stage=1
-        echo 'App retirement was not confirmed; protected recovery snapshot retained. No quarantined object will be deleted.' >&2
+        bridge_manual_retirement_recovery "$bridge_stage"
         return 1
     fi
     /bin/rm -f "$bridge_stage/retirement.unconfirmed" || { bridge_preserve_stage=1; return 1; }
+}
+bridge_manual_retirement_recovery() {
+    printf 'WMB_MANUAL_RECOVERY_REQUIRED\nUnconfirmed App retirement requires inspection of the protected recovery snapshot at %s. Preserve the journal and snapshot; nothing quarantined will be deleted.\n' "$1" >&2
+}
+bridge_retirement_resolved() {
+    local bridge_saved_stage="$1" bridge_record="$1/retirement.unconfirmed"
+    local bridge_header bridge_relative bridge_expected bridge_extra='' bridge_target bridge_id bridge_known=0
+    [[ -f "$bridge_record" && ! -L "$bridge_record" && "$(/usr/bin/wc -c < "$bridge_record")" -le 256 ]] || return 1
+    {
+        IFS= read -r bridge_header || return 1
+        if [[ "$bridge_header" == WMB-RETIRE-2 ]]; then
+            IFS= read -r bridge_relative && IFS= read -r bridge_expected || return 1
+            if IFS= read -r bridge_extra || [[ -n "$bridge_extra" ]]; then return 1; fi
+        elif [[ "$bridge_header" == WMB-RETIRE-UNCONFIRMED ]]; then
+            # An older record names no destination. Infer only the original App's
+            # forward move when no rejected directory could hold unknown contents.
+            [[ -f "$bridge_saved_stage/original.identity" &&
+               -z "$(/usr/bin/find "$bridge_saved_stage" -maxdepth 1 -name 'rejected.*' -print -quit)" ]] || return 1
+            bridge_relative=retired-application.app
+            bridge_expected="$(/bin/cat "$bridge_saved_stage/original.identity")"
+            if IFS= read -r bridge_extra || [[ -n "$bridge_extra" ]]; then return 1; fi
+        else return 1
+        fi
+    } < "$bridge_record"
+    [[ "$bridge_expected" =~ ^-?[0-9]+:[0-9]+$ ]] || return 1
+    if [[ "$bridge_relative" == retired-application.app ]]; then
+        [[ -f "$bridge_saved_stage/original.identity" && "$bridge_expected" == "$(/bin/cat "$bridge_saved_stage/original.identity")" ]] || return 1
+    elif [[ "$bridge_relative" =~ ^rejected\.[A-Za-z0-9]{6}/WindowsMacBridge\.app$ ]]; then
+        for bridge_id in published original restored; do
+            if [[ -f "$bridge_saved_stage/$bridge_id.identity" && "$bridge_expected" == "$(/bin/cat "$bridge_saved_stage/$bridge_id.identity")" ]]; then
+                bridge_known=1; break
+            fi
+        done
+        [[ "$bridge_known" == 1 ]] || return 1
+    else return 1
+    fi
+    bridge_target="$bridge_saved_stage/$bridge_relative"
+    # Exactly one endpoint must hold the expected bundle, with the other absent.
+    # A foreign or ambiguous object at either end stays in the protected snapshot.
+    if [[ -d "$bridge_target" && ! -L "$bridge_target" && ! -e "$bridge_app" && ! -L "$bridge_app" ]]; then
+        [[ "$(bridge_identity "$bridge_target")" == "$bridge_expected" ]]
+    else
+        [[ -d "$bridge_app" && ! -L "$bridge_app" && ! -e "$bridge_target" && ! -L "$bridge_target" &&
+           "$(bridge_identity "$bridge_app")" == "$bridge_expected" ]]
+    fi
 }
 bridge_restore_application() {
     local bridge_restore="$bridge_stage/retired-application.app" bridge_rejected bridge_expected
@@ -182,6 +229,7 @@ bridge_recover_interrupted() {
     local bridge_mode bridge_header bridge_saved_stage bridge_saved_pid bridge_saved_boot
     local bridge_saved_root bridge_saved_app bridge_saved_helper bridge_saved_driver bridge_new_stage bridge_check
     local bridge_saved_driver_kind=reuse bridge_saved_driver_version='' bridge_saved_driver_active=0 bridge_saved_phase
+    local bridge_resolved_retirement=0
     bridge_mode="$(/usr/bin/stat -f '%Lp' "$bridge_recovery")"
     [[ "$((8#$bridge_mode & 077))" == 0 && "$(/usr/bin/wc -c < "$bridge_recovery")" -le 1024 ]] || {
         echo 'Recovery journal has unsafe permissions or size; nothing was changed.' >&2; return 1; }
@@ -212,13 +260,18 @@ bridge_recover_interrupted() {
     esac
     bridge_mode="$(/usr/bin/stat -f '%Lp' "$bridge_saved_stage")"
     [[ "$((8#$bridge_mode & 077))" == 0 && -z "$(/usr/bin/find "$bridge_saved_stage" -type l -print -quit)" ]] || {
-        echo 'Recovery snapshot has unsafe permissions or symlinks; nothing was changed.' >&2; return 1; }
-    # A prior retirement may have quarantined a foreign object. Never let a
-    # subsequent recovery clean that snapshot, even if the App path is now free.
-    [[ ! -e "$bridge_saved_stage/retirement.unconfirmed" ]] || {
-        echo 'Unconfirmed App retirement requires inspection of the protected recovery snapshot; nothing was changed.' >&2; return 1; }
-    if [[ "$bridge_saved_boot" == "$(/usr/sbin/sysctl -n kern.bootsessionuuid)" ]] && kill -0 "$bridge_saved_pid" 2>/dev/null; then
+        if [[ -e "$bridge_saved_stage/retirement.unconfirmed" || -L "$bridge_saved_stage/retirement.unconfirmed" ]]; then
+            bridge_manual_retirement_recovery "$bridge_saved_stage"
+        else echo 'Recovery snapshot has unsafe permissions or symlinks; nothing was changed.' >&2
+        fi
+        return 1
+    }
+    if [[ "$bridge_saved_boot" == "$bridge_boot_session" ]] && kill -0 "$bridge_saved_pid" 2>/dev/null; then
         echo 'Another installer may still be running; recovery refused.' >&2; return 1
+    fi
+    if [[ -e "$bridge_saved_stage/retirement.unconfirmed" || -L "$bridge_saved_stage/retirement.unconfirmed" ]]; then
+        bridge_retirement_resolved "$bridge_saved_stage" || { bridge_manual_retirement_recovery "$bridge_saved_stage"; return 1; }
+        bridge_resolved_retirement=1
     fi
     if [[ "$bridge_saved_app" == 1 ]]; then
         [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$bridge_saved_stage/previous/WindowsMacBridge.app/Contents/Info.plist")" == local.WindowsMacBridge ]] || {
@@ -244,6 +297,9 @@ bridge_recover_interrupted() {
         bridge_saved_phase="$(/bin/cat "$bridge_stage/driver.phase")"
         case "$bridge_saved_phase" in prepared|restored) ;; changed) bridge_driver_changed=1 ;;
             *) echo 'Invalid Driver phase in recovery snapshot.' >&2; return 1 ;; esac
+    fi
+    if [[ "$bridge_resolved_retirement" == 1 ]]; then
+        /bin/rm "$bridge_stage/retirement.unconfirmed"
     fi
     bridge_rollback || return 1
     /bin/rm -f "$bridge_recovery"
@@ -311,6 +367,9 @@ bridge_verify_shared_driver() {
     }
 }
 
+bridge_boot_session="$(/usr/sbin/sysctl -n kern.bootsessionuuid)" && [[ "$bridge_boot_session" =~ ^[[:xdigit:]-]{36}$ ]] || {
+    echo 'Could not verify the current boot session; nothing was changed.' >&2; exit 1;
+}
 bridge_recover_interrupted
 # Recovery must precede this check: a failed old copy may have no Info.plist.
 if [[ -e "$bridge_app" ]]; then
@@ -383,7 +442,7 @@ bridge_driver_prepare
 /bin/chmod 755 "$bridge_root"
 bridge_journal_tmp="$(/usr/bin/mktemp "$bridge_root/.install-recovery.XXXXXX")"
 printf 'WMB-INSTALL-2\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' "$bridge_stage" "$$" \
-    "$(/usr/sbin/sysctl -n kern.bootsessionuuid)" "$bridge_root_existed" "$bridge_app_saved" \
+    "$bridge_boot_session" "$bridge_root_existed" "$bridge_app_saved" \
     "$bridge_helper_running" "$bridge_driver_running" "$bridge_driver_kind" "$bridge_driver_old_version" \
     "$bridge_driver_old_active" > "$bridge_journal_tmp"
 /bin/sync

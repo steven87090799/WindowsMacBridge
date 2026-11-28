@@ -21,7 +21,7 @@ struct ClipboardReliabilityTests {
     @Test func knownRemoteSourcesShareBasicClipboardRegardlessOfSemanticProfile() {
         for semantics in RemoteSemantics.allCases {
             let producer = RemoteProducer(processID: 77, identity: "test", session: 1, revision: 1,
-                transport: .generic, confidence: .known, semantics: semantics, independentFlags: true)
+                transport: .googleRemoteDesktop, confidence: .known, semantics: semantics, independentFlags: true)
             var configuration = SourceTranslationConfiguration(); configuration.enabled = true
             configuration.layoutSupported = false
             configuration.context = .init(processID: 17, mode: .macOS)

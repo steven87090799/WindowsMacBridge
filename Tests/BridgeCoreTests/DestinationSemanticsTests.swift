@@ -3,17 +3,43 @@ import Testing
 
 struct DestinationSemanticsTests {
     @Test func denyingHelperActionsPreservesOriginalPairsInsteadOfSwallowingLegacyChords() {
-        for usage: UInt16 in [0x1b, 0x46] {
+        for usage: UInt16 in [0x3b, 0x4c, 0x46] { // F2, Delete and Print Screen require actions.
             var hid = HIDTranslationEngine(); _ = hid.register(1)
             hid.configure(context: .init(processID: 1, bundleID: "com.apple.finder", mode: .macOS),
                 layoutSupported: true, finderEnabled: true, screenshotEnabled: true, actionsEnabled: false)
-            _ = hid.observe(device: 1, page: 7, usage: 0xe0, down: true)
             let action = hid.observe(device: 1, page: 7, usage: usage, down: true)
             var out = HIDOutput(); let first = hid.render(into: &out)
-            #expect(action == nil && first && out.modifiers == 1 && out.keys.prefix(out.keyCount).contains(usage))
+            #expect(action == nil && first && out.modifiers == 0 && out.keys.prefix(out.keyCount).contains(usage))
             _ = hid.observe(device: 1, page: 7, usage: usage, down: false)
             let released = hid.render(into: &out)
-            #expect(released && out.modifiers == 1 && out.keyCount == 0)
+            #expect(released && out.isEmpty)
+        }
+    }
+
+    @Test func perDeviceFinderRulesKeepKeyboardEquivalentsWithoutGrantingActions() {
+        let chords: [(inputModifier: UInt16, inputKey: UInt16, outputKey: UInt16)] = [
+            (0xe0, 0x17, 0x17), // Ctrl+T opens a tab.
+            (0xe0, 0x08, 0x09), // Ctrl+E opens search with Command+F.
+            (0xe3, 0x28, 0x0c), // Alt+Enter opens Get Info with Command+I.
+            (0xe0, 0x1b, 0x1b), // Ctrl+X uses the usual edit chord without preparing a file move.
+            (0xe0, 0x19, 0x19), // Ctrl+V remains the usual paste chord.
+        ]
+        for chord in chords {
+            var hid = HIDTranslationEngine()
+            let registered = hid.register(1)
+            #expect(registered)
+            hid.configure(context: .init(processID: 1, bundleID: "com.apple.finder", mode: .macOS),
+                layoutSupported: true, finderEnabled: true, actionsEnabled: false)
+            _ = hid.observe(device: 1, page: 7, usage: chord.inputModifier, down: true)
+            let action = hid.observe(device: 1, page: 7, usage: chord.inputKey, down: true)
+            var output = HIDOutput()
+            let rendered = hid.render(into: &output)
+            #expect(rendered)
+            #expect(action == nil && output.modifiers == 8 && output.keys.prefix(output.keyCount).elementsEqual([chord.outputKey]))
+            _ = hid.observe(device: 1, page: 7, usage: chord.inputKey, down: false)
+            _ = hid.observe(device: 1, page: 7, usage: chord.inputModifier, down: false)
+            let released = hid.render(into: &output)
+            #expect(released && output.isEmpty)
         }
     }
     @Test func globalWindowsChordsAreEncodedInHIDBeforeWindowServerCanStealWinTab() {

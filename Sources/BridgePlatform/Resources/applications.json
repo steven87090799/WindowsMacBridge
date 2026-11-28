@@ -8,6 +8,7 @@
   "com.github.wez.wezterm": "terminal",
   "co.zeit.hyper": "terminal",
   "com.microsoft.rdc.macos": "remoteWindows",
+  "com.google.Chrome.app.cmkncekebbebpfilplodngbpllndjkfo": "remoteWindows",
   "com.p5sys.jump.mac.viewer": "remoteWindows",
   "com.p5sys.jump.mac.viewer.web": "remoteWindows",
   "tv.parsec.www": "remoteWindows",

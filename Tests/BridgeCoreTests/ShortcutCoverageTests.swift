@@ -21,7 +21,9 @@ struct ShortcutCoverageTests {
         .init(app: "text", key: 118, output: 13), .init(app: "chrome", key: 5, output: 5),
         .init(app: "chrome", key: 4, output: 16), .init(app: "chrome", key: 38, output: 38, flags: [.command, .shift]),
         .init(app: "chrome", key: 2, input: .command, output: 37),
-        .init(app: "chrome", key: 40, output: 37),
+        .init(app: "chrome", key: 40, output: 3, flags: [.command, .option]),
+        .init(app: "chrome", key: 14, output: 3, flags: [.command, .option]),
+        .init(app: "chrome", key: 8, input: [.control, .shift], output: 8, flags: [.command, .option]),
         .init(app: "chrome", key: 9, input: [.control, .shift], output: 9, flags: [.command, .shift]),
         .init(app: "chrome", key: 32, output: 32, flags: [.command, .option]),
         .init(app: "chrome", key: 117, input: [.control, .shift], output: 51, flags: [.command, .shift]),
@@ -45,6 +47,8 @@ struct ShortcutCoverageTests {
         .init(app: "firefox", key: 38, input: [.control, .shift], output: 38, flags: [.command, .shift]),
         .init(app: "firefox", key: 8, input: [.control, .shift], output: 8, flags: [.command, .option]),
         .init(app: "edge", key: 38, output: 37, flags: [.command, .option]),
+        .init(app: "edge", key: 40, output: 3, flags: [.command, .option]),
+        .init(app: "edge", key: 14, output: 3, flags: [.command, .option]),
         .init(app: "opera", key: 38, output: 38),
         .init(app: "opera", key: 4, output: 4, flags: [.command, .shift]),
         .init(app: "opera", key: 32, output: 32),
@@ -52,6 +56,7 @@ struct ShortcutCoverageTests {
         .init(app: "safari", key: 38, output: 37, flags: [.command, .option]),
         .init(app: "safari", key: 15, input: [.control, .shift], output: 15, flags: [.command, .option]),
         .init(app: "finder", key: 3, output: 3), .init(app: "finder", key: 17, output: 17),
+        .init(app: "finder", key: 99, input: [], output: 3),
         .init(app: "finder", key: 36, input: .command, output: 34),
         .init(app: "finder", key: 118, output: 13)
     ]

@@ -114,6 +114,9 @@ elif name == 'pgrep':
     sys.exit(1)
 elif name == 'ps':
     print('0' if fail == 'root_runtime' else '501')
+elif name == 'sysctl':
+    if args != ['-n', 'kern.bootsessionuuid'] or fail == 'boot_identity': sys.exit(1)
+    print('00000000-0000-0000-0000-000000000001')
 elif name == 'lsof':
     print('p4242\nf3\nf4' if fail == 'foreign_client' else 'p4242\nf3')
 elif name == 'systemextensionsctl':
@@ -180,6 +183,9 @@ if args[:1] == ['--retire-owned']:
         os.rename(src, root/'displaced-inside-retirement.app')
         pathlib.Path(src).mkdir(); (pathlib.Path(src)/'foreign').write_text('foreign-must-survive')
     libc = ctypes.CDLL(None, use_errno=True)
+    if os.environ.get('WMB_FAIL') == 'kill_before_retirement':
+        import signal
+        os.kill(os.getppid(), signal.SIGKILL); sys.exit(44)
     if libc.renamex_np(src.encode(), dst.encode(), 0x4) != 0: sys.exit(73)
     if inside_race:
         pathlib.Path(src).mkdir(); (pathlib.Path(src)/'blocker').write_text('also-foreign')
@@ -332,7 +338,7 @@ class InstallBackendTests(unittest.TestCase):
         text = text.replace('/private/var/tmp/WindowsMacBridge-install.', str(root/'WindowsMacBridge-install.'))
         for command in ['/usr/bin/ditto','/usr/sbin/chown','/bin/chmod','/usr/bin/codesign','/usr/sbin/pkgutil',
                         '/usr/sbin/installer','/usr/bin/shasum','/bin/launchctl','/usr/bin/pgrep','/bin/ps',
-                        '/usr/bin/stat','/usr/bin/install']:
+                        '/usr/bin/stat','/usr/bin/install','/usr/sbin/sysctl']:
             stub = tools/Path(command).name; stub.write_text(STUB); stub.chmod(0o755)
             text = text.replace(command, str(stub))
         roles = (payload/'AppProcess.sh').read_text().replace('/usr/bin/pgrep',str(tools/'pgrep')).replace('/bin/ps',str(tools/'ps'))
@@ -690,24 +696,34 @@ class InstallBackendTests(unittest.TestCase):
                                env=env, capture_output=True, text=True, timeout=20)
         self.assertNotEqual(retry.returncode, 0)
         self.assertIn('Unconfirmed App retirement requires inspection', retry.stderr)
+        self.assertIn('WMB_MANUAL_RECOVERY_REQUIRED', retry.stderr)
         self.assertEqual(foreign[0].read_text(), 'foreign-must-survive')
         self.assertTrue(journal.exists())
 
-    def test_kill_after_retirement_preserves_the_durable_intent_and_old_app(self):
-        root, app, helper, _, result = self.run_install(fail='kill_after_retirement')
-        self.assertEqual(result.returncode, -9)
-        journal = helper/'.install-recovery'
-        stage = Path(journal.read_text().splitlines()[1])
-        self.assertTrue((stage/'retirement.unconfirmed').exists())
-        self.assertEqual((stage/'retired-application.app/identity').read_text(), 'old-app')
-        env = dict(os.environ, WMB_TEST_ROOT=str(root), WMB_DRIVER_SHA=DRIVER_SHA,
-                   WMB_ROLLBACK_SHA=ROLLBACK_SHA, WMB_RECEIPT='installed', WMB_FAIL='')
-        retry = subprocess.run(['/bin/bash', str(root/'InstallBackend.sh'), str(root/'payload')],
-                               env=env, capture_output=True, text=True, timeout=20)
-        self.assertNotEqual(retry.returncode, 0)
-        self.assertIn('Unconfirmed App retirement requires inspection', retry.stderr)
-        self.assertTrue(journal.exists())
-        self.assertEqual((stage/'retired-application.app/identity').read_text(), 'old-app')
+    def test_verified_original_app_is_recovered_after_interrupted_retirement(self):
+        for failure, legacy in [('kill_before_retirement', False), ('kill_after_retirement', False),
+                                ('kill_after_retirement', True)]:
+            with self.subTest(failure=failure, legacy=legacy):
+                root, app, helper, daemons, result = self.run_install(fail=failure)
+                self.assertEqual(result.returncode, -9)
+                journal = helper/'.install-recovery'
+                stage = Path(journal.read_text().splitlines()[1])
+                intent = stage/'retirement.unconfirmed'
+                self.assertEqual(intent.read_text().splitlines()[:2], ['WMB-RETIRE-2', 'retired-application.app'])
+                original = app if failure == 'kill_before_retirement' else stage/'retired-application.app'
+                self.assertEqual((original/'identity').read_text(), 'old-app')
+                if legacy:
+                    intent.write_text('WMB-RETIRE-UNCONFIRMED\n')
+                # Abort the new installation after recovery so the restored App can be checked.
+                env = dict(os.environ, WMB_TEST_ROOT=str(root), WMB_DRIVER_SHA=DRIVER_SHA,
+                           WMB_ROLLBACK_SHA=ROLLBACK_SHA, WMB_RECEIPT='query_error', WMB_FAIL='')
+                retry = subprocess.run(['/bin/bash', str(root/'InstallBackend.sh'), str(root/'payload')],
+                                       env=env, capture_output=True, text=True, timeout=20)
+                self.assertNotEqual(retry.returncode, 0)
+                self.assertIn('Recovered an interrupted App/runtime/service update', retry.stdout)
+                self.assertFalse(journal.exists())
+                self.assertFalse(stage.exists())
+                self.assert_original(app, helper, daemons)
 
     def test_snapshot_replacement_never_becomes_the_original_identity(self):
         root, app, helper, _, result = self.run_install(fail='snapshot_replaced')
@@ -756,6 +772,14 @@ class InstallBackendTests(unittest.TestCase):
             self.assertNotEqual(result.returncode,0)
             self.assert_original(app,helper,daemons)
             self.assertFalse((root/'driver-installed').exists())
+
+    def test_unavailable_boot_identity_does_not_write_a_broken_recovery_journal(self):
+        root, app, helper, daemons, result = self.run_install(fail='boot_identity')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Could not verify the current boot session', result.stderr)
+        self.assert_original(app, helper, daemons)
+        self.assertFalse((helper/'.install-recovery').exists())
+        self.assertFalse((root/'driver-installed').exists())
 
     def test_failed_activation_recovery_retains_journal_until_rollback_succeeds(self):
         root, _, helper, _, result = self.run_install(receipt='7.3.0',fail='kill_during_driver')

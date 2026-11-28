@@ -47,4 +47,17 @@ struct EngineWakePolicyTests {
         #expect(inbox.take()?.semantics == .windows)
         #expect(!inbox.observe(processID: 7, key: 8, phase: .down, flags: .control, repeatKey: false))
     }
+
+    @Test func discoveredHostStillNeedsItsFirstRealKeyboardObservation() {
+        let host = RemoteProducer(processID: 7, identity: "vnc", session: 1, revision: 1,
+                                  transport: .vnc, confidence: .known)
+        let evidence = InputOriginEvidence(processID: 7, stateID: 0)
+        let discovered = InputRoutingSnapshot(producers: [host])
+        let observed = InputRoutingSnapshot(producers: [host], observedProducerPIDs: [7])
+        for (snapshot, keyboard, expected) in [(discovered, true, true), (discovered, false, false), (observed, true, false)] {
+            let origin = snapshot.classify(evidence, physicalBackend: .eventTap)
+            #expect(InputEngine.shouldObserveProducer(evidence, origin: origin, routing: snapshot,
+                isKeyboard: keyboard, recentlyReported: [7]) == expected)
+        }
+    }
 }

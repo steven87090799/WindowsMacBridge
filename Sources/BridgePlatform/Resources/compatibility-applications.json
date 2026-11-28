@@ -25,7 +25,7 @@
     "^com\\.apple\\.Safari$",
     "^com\\.apple\\.SafariTechnologyPreview$",
     "^com\\.google\\.Chrome$",
-    "^com\\.google\\.Chrome\\.canary$",
+    "^com\\.google\\.Chrome\\.(beta|dev|canary)$",
     "^com\\.microsoft\\.edgemac$",
     "^com\\.microsoft\\.edgemac\\.(Beta|Dev|Canary)$",
     "^org\\.mozilla\\.firefox$",

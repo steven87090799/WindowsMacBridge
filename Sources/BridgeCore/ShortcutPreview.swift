@@ -7,7 +7,7 @@ public enum ShortcutPreviewSource: String, CaseIterable, Sendable {
         case .local: "本機鍵盤"
         case .remoteWindows: "遠端：原始 Windows 按鍵"
         case .remoteMac: "遠端：已轉成 Mac 按鍵"
-        case .remoteAutomatic: "遠端：自動判定"
+        case .remoteAutomatic: "遠端：自動判定（未知來源）"
         }
     }
 }

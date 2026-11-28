@@ -35,6 +35,7 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
         let deadline: Double
         let source: SourceWorkToken?
         let cutTicket: UInt64
+        let windowTarget: FocusedWindowTarget?
     }
     private let lock = NSLock()
     private var pending = [Request?](repeating: nil, count: 16)
@@ -69,6 +70,10 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
     public var hasPendingFinderCut: Bool { clipboardIntent.pending != 0 }
     public func observeNativeCopy() { clipboardIntent.observeCopy() }
     private var rejected: UInt64 = 0
+    private var focusedWindow: FocusedWindowTarget?
+    @MainActor private lazy var windowObserver = ActiveWindowObserver { [weak self] target in
+        self?.updateFocusedWindow(target)
+    }
     @MainActor public var onScreenshot: (@MainActor @Sendable (ScreenshotKind, SourceWorkToken?) -> Void)?
 
     public init(marker: Int64, authorization: (@MainActor @Sendable (ApplicationContext) -> Bool)? = nil,
@@ -84,6 +89,16 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
         self.terminalSelection = terminalSelection; self.terminalKeyEmitter = terminalKeyEmitter
         self.keyEmitter = keyEmitter; self.finderPasteboard = finderPasteboard; self.finderFocus = finderFocus
         self.textFocus = textFocus
+    }
+
+    @MainActor public func observeActiveWindow(processID: Int32) {
+        windowObserver.follow(processID: processID)
+    }
+
+    @MainActor func updateFocusedWindow(_ target: FocusedWindowTarget?) {
+        lock.lock(); defer { lock.unlock() }
+        focusedWindow?.work.invalidate()
+        focusedWindow = target
     }
 
     /// Per-device preferences invalidate local work without revoking a remote source.
@@ -130,16 +145,25 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
         switch action { case .finder(.copy), .finder(.cut), .finder(.paste): clipboard = true; default: clipboard = false }
         guard enabled, context == expected, (clipboard ? clipboardCount < clipboardPending.count : count < pending.count) else { rejected &+= 1; lock.unlock(); return false }
         if case .finder = action, !finderEnabled { lock.unlock(); return false }
+        let windowTarget: FocusedWindowTarget?
+        if case .window = action {
+            guard let target = focusedWindow, target.processID == expected.processID, target.work.isCurrent else {
+                message = "目前沒有可確認的焦點視窗，未執行關閉。"
+                rejected &+= 1; lock.unlock(); return false
+            }
+            windowTarget = target
+        } else { windowTarget = nil }
         let lifetime: Double
         switch action {
-        case .window, .system: lifetime = 10 // Native App startup can exceed a keyboard action's 0.6s lifetime.
+        case .system: lifetime = 10 // Native App startup can exceed a keyboard action's 0.6s lifetime.
         default: lifetime = 0.6
         }
         if action == .finder(.copy) { clipboardIntent.observeCopy() }
         let ticket = action == .finder(.cut) ? clipboardIntent.beginCut() : clipboardIntent.pending
         let request = Request(action: action, context: context, generation: generation,
                                      localGeneration: localGeneration,
-                                     deadline: clock() + lifetime, source: source, cutTicket: ticket)
+                                     deadline: clock() + lifetime, source: source, cutTicket: ticket,
+                                     windowTarget: windowTarget)
         let start: Bool
         if clipboard {
             clipboardPending[clipboardWriteIndex] = request
@@ -173,7 +197,7 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
             (request.source != nil || localGeneration == request.localGeneration) &&
             (ignoreDeadline || clock() < request.deadline)
         lock.unlock()
-        return current && (request.source?.validForAsyncWork ?? true)
+        return current && (request.source?.validForAsyncWork ?? true) && (request.windowTarget?.work.isCurrent ?? true)
     }
     private func report(_ value: String) {
         lock.lock(); message = value; lock.unlock()
@@ -335,8 +359,9 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
         guard request.context.mode.allowsTranslation else { return }
         switch action {
         case .close:
+            guard let target = request.windowTarget else { return }
             let closed = await Task.detached(priority: .userInitiated) { [self] in
-                WindowCloseExecutor.close(pid: request.context.processID) {
+                WindowCloseExecutor.close(target: target) {
                     self.isCurrent(request) && !IsSecureEventInputEnabled()
                 }
             }.value
@@ -444,16 +469,14 @@ enum FinderFocusReader {
 }
 
 enum WindowCloseExecutor {
-    /// Four bounded calls to the focused window only. AXPress preserves the App's save prompt.
-    static func close(pid: Int32, valid: () -> Bool) -> Bool {
+    /// AXPress preserves the App's save prompt. Never retarget the queued request.
+    static func close(target: FocusedWindowTarget, valid: () -> Bool) -> Bool {
         guard valid() else { return false }
         let deadline = ProcessInfo.processInfo.systemUptime + 0.3
-        let app = AXUIElementCreateApplication(pid)
+        let app = AXUIElementCreateApplication(target.processID)
         AXUIElementSetMessagingTimeout(app, 0.05)
-        var windowValue: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &windowValue) == .success,
-              let windowValue, CFGetTypeID(windowValue) == AXUIElementGetTypeID() else { return false }
-        let window = unsafeDowncast(windowValue, to: AXUIElement.self)
+        let window = target.window
+        guard let first = FocusedWindowTarget.read(from: app), CFEqual(window, first) else { return false }
         AXUIElementSetMessagingTimeout(window, 0.05)
         var buttonValue: CFTypeRef?
         guard AXUIElementCopyAttributeValue(window, kAXCloseButtonAttribute as CFString, &buttonValue) == .success,
@@ -463,11 +486,10 @@ enum WindowCloseExecutor {
         var enabled: CFTypeRef?
         guard AXUIElementCopyAttributeValue(button, kAXEnabledAttribute as CFString, &enabled) == .success,
               (enabled as? Bool) == true, valid(), ProcessInfo.processInfo.systemUptime < deadline else { return false }
-        var frontmost: CFTypeRef?, currentWindow: CFTypeRef?
+        var frontmost: CFTypeRef?
         guard AXUIElementCopyAttributeValue(app, kAXFrontmostAttribute as CFString, &frontmost) == .success,
               (frontmost as? Bool) == true,
-              AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &currentWindow) == .success,
-              let currentWindow, CFEqual(window, currentWindow), valid(),
+              let currentWindow = FocusedWindowTarget.read(from: app), CFEqual(window, currentWindow), valid(),
               ProcessInfo.processInfo.systemUptime < deadline else { return false }
         return AXUIElementPerformAction(button, kAXPressAction as CFString) == .success
     }

@@ -410,7 +410,7 @@ public struct ScreenshotStatus: Equatable, Sendable {
             log("\(reason)：截圖工具不可執行")
             return
         }
-        guard fileManager.isWritableFile(atPath: captureDirectory().path) else {
+        guard fileManager.isWritableFile(atPath: captureDirectory(for: .region).path) else {
             destroyTap()
             destroyNativeTap()
             setStatus(issue: "截圖儲存位置不可寫。", result: "檢查失敗")
@@ -688,7 +688,7 @@ public struct ScreenshotStatus: Equatable, Sendable {
             if capture.complete(token) { setStatus(issue: "螢幕錄製權限不可用。", result: "permissionDenied") }
             return
         }
-        let destination = captureURL()
+        let destination = captureURL(for: kind)
         activeDestination = destination
         scheduleCaptureTimeout(token)
         jobKind = kind
@@ -856,8 +856,8 @@ public struct ScreenshotStatus: Equatable, Sendable {
             (session[kCGSessionUserIDKey as String] as? NSNumber)?.uint32Value == getuid()
     }
 
-    private func captureURL() -> URL {
-        let directory = captureDirectory()
+    private func captureURL(for kind: ScreenshotKind) -> URL {
+        let directory = captureDirectory(for: kind)
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss"
         let name = Self.temporaryCapturePrefix + "\(formatter.string(from: Date()))-\(UUID().uuidString.prefix(8)).png"
@@ -883,11 +883,11 @@ public struct ScreenshotStatus: Equatable, Sendable {
         }
     }
 
-    private func captureDirectory() -> URL {
+    private func captureDirectory(for kind: ScreenshotKind) -> URL {
         if let captureDirectoryOverride { return captureDirectoryOverride }
         // Save-to-disk is explicit (Win+PrintScreen). Region/native shortcuts
         // use a private temporary file; no Desktop watch or folder TCC at launch.
-        return jobKind == .fullScreenSave ? desktopDirectory() : fileManager.temporaryDirectory
+        return kind == .fullScreenSave ? desktopDirectory() : fileManager.temporaryDirectory
     }
 
     private func desktopDirectory() -> URL {

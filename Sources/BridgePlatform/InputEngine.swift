@@ -33,6 +33,9 @@ public struct EngineConfiguration: Equatable, Sendable {
     public var physicalBackend: InputBackend = .eventTap
     public var inputRouting = InputRoutingSnapshot()
     public var deviceInputs: [DeviceInputPreference] = []
+    public var hostAllowsTranslation: Bool {
+        physicalBackend != .deviceHID || runtimePolicy?.input.manualPassThrough != true
+    }
     public var destinationSemantics: Bool {
         physicalBackend == .deviceHID && keyboardScope == .allKeyboards &&
             !deviceInputs.contains { $0.experience == .nativeMac }
@@ -93,7 +96,7 @@ private final class EngineMailbox: @unchecked Sendable {
     var status = EngineStatus()
     var stopping = false
     var runLoop: CFRunLoop?
-    var wakeQueued = false
+    var maintenanceSource: CFRunLoopSource?
     /// A lifecycle/host request: re-read permissions now, not on the key-edge budget.
     var authorizationCheckRequested = true
 }
@@ -117,6 +120,8 @@ public final class InputEngine: @unchecked Sendable {
     private var status = EngineStatus()
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
+    private var maintenanceSource: CFRunLoopSource?
+    private var inputAuthorizationCheckRequested = false
     private var lastTrust = false
     private var lastPostAccess = false
     private var lastListenAccess = false
@@ -158,7 +163,7 @@ public final class InputEngine: @unchecked Sendable {
             MainActor.assumeIsolated { self.activityHandler?() }
         }
     }
-    // Physical fallback + 16 remote ledgers, plus one app-switch modifier per remote.
+    // Physical fallback + 16 incoming-source ledgers and their app-switch modifiers.
     private var releases = [(UInt16, Modifiers, Int32)?](repeating: nil, count: 17 * 128 + 17)
     private var releaseCount = 0
 
@@ -171,6 +176,9 @@ public final class InputEngine: @unchecked Sendable {
     }
     @MainActor public func setScreenshotHandler(_ handler: @escaping @MainActor @Sendable (ScreenshotKind, SourceWorkToken?) -> Void) {
         actions.onScreenshot = handler
+    }
+    @MainActor public func observeActiveWindow(processID: Int32) {
+        actions.observeActiveWindow(processID: processID)
     }
     /// Invoke once per instance, by the owning lifecycle coordinator.
     public func start() { Thread { [self] in run() }.start() }
@@ -218,80 +226,94 @@ public final class InputEngine: @unchecked Sendable {
 
     private func wake() {
         mailbox.lock.lock()
-        guard let loop = mailbox.runLoop, !mailbox.wakeQueued else { mailbox.lock.unlock(); return }
-        mailbox.wakeQueued = true; mailbox.lock.unlock()
-        CFRunLoopPerformBlock(loop, CFRunLoopMode.commonModes.rawValue) { [weak self] in
-            guard let self else { return }
-            mailbox.lock.lock(); mailbox.wakeQueued = false; mailbox.lock.unlock()
-            autoreleasepool { tick() }
-        }
+        let loop = mailbox.runLoop, source = mailbox.maintenanceSource
+        mailbox.lock.unlock()
+        guard let loop, let source else { return }
+        CFRunLoopSourceSignal(source)
         CFRunLoopWakeUp(loop)
+    }
+
+    /// The input thread can signal its own source without taking the host lock.
+    private func requestInputTick() {
+        guard let maintenanceSource else { return }
+        CFRunLoopSourceSignal(maintenanceSource)
+        CFRunLoopWakeUp(CFRunLoopGetCurrent())
     }
 
     private func run() {
         Thread.current.name = "WindowsMacBridge.Input"
-        mailbox.lock.lock(); mailbox.runLoop = CFRunLoopGetCurrent(); mailbox.lock.unlock()
-        // A source keeps the inactive loop alive without a recurring timer.
+        let loop = CFRunLoopGetCurrent()
+        // The source keeps the inactive loop alive, and coalesces host and key wakes.
         var context = CFRunLoopSourceContext()
-        context.perform = { _ in }
-        let idleSource = CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &context)!
-        CFRunLoopAddSource(CFRunLoopGetCurrent(), idleSource, .commonModes)
+        context.info = Unmanaged.passUnretained(self).toOpaque()
+        context.perform = { info in
+            guard let info else { return }
+            let engine = Unmanaged<InputEngine>.fromOpaque(info).takeUnretainedValue()
+            autoreleasepool { engine.tick() }
+        }
+        let source = CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &context)!
+        maintenanceSource = source
+        CFRunLoopAddSource(loop, source, .commonModes)
+        mailbox.lock.lock()
+        mailbox.runLoop = loop; mailbox.maintenanceSource = source
+        mailbox.lock.unlock()
         autoreleasepool { tick() }
-        CFRunLoopRun()
+        mailbox.lock.lock(); let stopping = mailbox.stopping; mailbox.lock.unlock()
+        if !stopping { CFRunLoopRun() }
         expiryTimer?.invalidate(); expiryTimer = nil
         queueReleases(); deliverReleases()
-        mailbox.lock.lock(); mailbox.runLoop = nil; mailbox.lock.unlock()
-        CFRunLoopRemoveSource(CFRunLoopGetCurrent(), idleSource, .commonModes)
+        mailbox.lock.lock()
+        mailbox.runLoop = nil; mailbox.maintenanceSource = nil
+        mailbox.lock.unlock()
+        CFRunLoopSourceInvalidate(source)
+        maintenanceSource = nil
         destroyTap()
         actions.update(context: .init(), enabled: false)
     }
 
-    private func readConfiguration() {
-        // update() coalesces run-loop wakes. Skipping this read on lock contention
-        // can leave the remote-source routing/semantics stale until another
-        // unrelated wake (the observed VNC workaround was toggling Windows Mode).
-        // This runs outside the keyboard callback; the mailbox copy is bounded.
-        mailbox.lock.lock()
-        let changed = revision != mailbox.revision
-        let deviceChanged = changed && configuration.deviceInputs != mailbox.configuration.deviceInputs
-        let pointerSourcesChanged = changed && configuration.inputRouting != mailbox.configuration.inputRouting
-        let deliveryChanged = changed && configuration.destinationSemantics != mailbox.configuration.destinationSemantics
-        let preserveModifiers = changed && mailbox.configuration.preservesModifiers(from: configuration)
-        if changed {
-            if pointerSourcesChanged || deviceChanged { mouseSelection.invalidate() }
-            if configuration.context != mailbox.configuration.context { deliveryContext = nil }
-            configuration = mailbox.configuration; revision = mailbox.revision
-        }
+    private func readConfiguration(waitingForMailbox: Bool) {
+        if waitingForMailbox { mailbox.lock.lock() }
+        else if !mailbox.lock.try() { requestInputTick(); return }
+        guard revision != mailbox.revision else { mailbox.lock.unlock(); return }
+        let next = mailbox.configuration
+        revision = mailbox.revision
         mailbox.lock.unlock()
-        if changed {
-            if configuration.restartToken != lastRestart || configuration.sessionActive != lastSessionActive {
-                for i in observedProducers.indices { observedProducers[i] = 0 }
-            }
-            if deliveryChanged { needsRecreation = true; attemptedStart = false }
-            if deviceChanged {
-                processor.drainTranslatedReleases { key, flags, pid in
-                    guard releaseCount < releases.count else { return }
-                    releases[releaseCount] = (key, flags, pid); releaseCount += 1
-                }
-                processor.invalidate()
-            }
-            if policyGeneration != configuration.generation {
-                queueReleases(invalidateRemote: !preserveModifiers, invalidateMouse: !preserveModifiers)
-                policyGeneration = configuration.generation; actionEpoch &+= 1
-                if !preserveModifiers { processor.invalidate() }
-            }
-            if lastRestart != configuration.restartToken {
-                lastRestart = configuration.restartToken
-                status.fault = nil; tapAuthorizationFault = false; status.emergencyPaused = false
-                recovery.reset(); attemptedStart = false
-                needsRecreation = true
-                processor.invalidate()
-                processor.resumeManualPassThrough()
-                actionEpoch &+= 1
-            }
-            diagnostics.configure(enabled: configuration.diagnostics, now: ProcessInfo.processInfo.systemUptime)
+
+        let deviceChanged = configuration.deviceInputs != next.deviceInputs
+        let pointerSourcesChanged = configuration.inputRouting.producers != next.inputRouting.producers
+        let deliveryChanged = configuration.destinationSemantics != next.destinationSemantics
+        let preserveModifiers = next.preservesModifiers(from: configuration)
+        if pointerSourcesChanged || deviceChanged { mouseSelection.invalidate() }
+        if configuration.context != next.context { deliveryContext = nil }
+        configuration = next
+
+        if configuration.restartToken != lastRestart || configuration.sessionActive != lastSessionActive {
+            for i in observedProducers.indices { observedProducers[i] = 0 }
         }
-        if changed { configureProcessor(preservingModifiersOnAppChange: preserveModifiers) }
+        if deliveryChanged { needsRecreation = true; attemptedStart = false }
+        if deviceChanged {
+            processor.drainTranslatedReleases { key, flags, pid in
+                guard releaseCount < releases.count else { return }
+                releases[releaseCount] = (key, flags, pid); releaseCount += 1
+            }
+            processor.invalidate()
+        }
+        if policyGeneration != configuration.generation {
+            queueReleases(invalidateRemote: !preserveModifiers, invalidateMouse: !preserveModifiers)
+            policyGeneration = configuration.generation; actionEpoch &+= 1
+            if !preserveModifiers { processor.invalidate() }
+        }
+        if lastRestart != configuration.restartToken {
+            lastRestart = configuration.restartToken
+            status.fault = nil; tapAuthorizationFault = false; status.emergencyPaused = false
+            recovery.reset(); attemptedStart = false
+            needsRecreation = true
+            processor.invalidate()
+            processor.resumeManualPassThrough()
+            actionEpoch &+= 1
+        }
+        diagnostics.configure(enabled: configuration.diagnostics, now: ProcessInfo.processInfo.systemUptime)
+        configureProcessor(preservingModifiersOnAppChange: preserveModifiers)
     }
 
     private func queueReleases(invalidateRemote: Bool = true, invalidateMouse: Bool = true) {
@@ -332,7 +354,7 @@ public final class InputEngine: @unchecked Sendable {
         status.backendIssue = !scopeSupported ? "指定鍵盤範圍／Native Mac 偏好需要裝置 HID；備援已停止實體快捷鍵翻譯，遠端來源保持獨立。" :
             configuration.physicalBackend == .deviceHID && !configuration.destinationSemantics ?
             "混合 Native Mac／Windows 裝置無法從接收事件區分 UC 來源；Finder／AX 操作保持停用。" : nil
-        let active = configuration.enabled && configuration.sessionActive &&
+        let active = configuration.enabled && configuration.hostAllowsTranslation && configuration.sessionActive &&
             status.accessibility && status.postAccess && hasInputAuthorization && !status.secureInput &&
             status.fault == nil && !status.emergencyPaused && scopeSupported
         let recipientContext = deliveryContext ?? configuration.context
@@ -352,8 +374,10 @@ public final class InputEngine: @unchecked Sendable {
                             preservingModifiersOnAppChange: preservingModifiersOnAppChange)
         var sourcePolicy = SourceTranslationConfiguration()
         sourcePolicy.context = recipientContext
-        sourcePolicy.enabled = configuration.enabled && configuration.sessionActive && status.accessibility && status.postAccess && hasInputAuthorization &&
+        sourcePolicy.enabled = configuration.enabled && configuration.hostAllowsTranslation && configuration.sessionActive &&
+            status.accessibility && status.postAccess && hasInputAuthorization &&
             !status.secureInput && status.fault == nil && !status.emergencyPaused && !processor.manualPassThrough
+        sourcePolicy.universalControlEnabled = active && (configuration.physicalBackend == .eventTap || configuration.destinationSemantics)
         sourcePolicy.layoutSupported = configuration.layoutSupported
         sourcePolicy.finderEnabled = configuration.finderEnabled
         sourcePolicy.finderPermanentDeleteEnabled = configuration.finderPermanentDeleteEnabled
@@ -376,11 +400,15 @@ public final class InputEngine: @unchecked Sendable {
     }
 
     private func tick() {
-        readConfiguration()
+        // This run-loop read always takes the latest revision even when the
+        // callback had to skip its eager read and wakes coalesced.
+        readConfiguration(waitingForMailbox: true)
         mailbox.lock.lock()
-        let stopping = mailbox.stopping, requested = mailbox.authorizationCheckRequested
+        let stopping = mailbox.stopping
+        let requested = mailbox.authorizationCheckRequested || inputAuthorizationCheckRequested
         mailbox.authorizationCheckRequested = false
         mailbox.lock.unlock()
+        inputAuthorizationCheckRequested = false
         if stopping { queueReleases(); deliverReleases(); CFRunLoopStop(CFRunLoopGetCurrent()); return }
         if needsRecreation { destroyTap(); needsRecreation = false }
 
@@ -526,8 +554,8 @@ public final class InputEngine: @unchecked Sendable {
 
     private func handle(_ type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            mailbox.lock.lock(); mailbox.authorizationCheckRequested = true; mailbox.lock.unlock()
-            queueReleases(); wake()
+            inputAuthorizationCheckRequested = true
+            queueReleases(); requestInputTick()
             processor.invalidate()
             actionEpoch &+= 1
             if configuration.enabled && configuration.sessionActive && status.accessibility &&
@@ -546,10 +574,10 @@ public final class InputEngine: @unchecked Sendable {
         let secure = IsSecureEventInputEnabled()
         if secure != status.secureInput {
             queueReleases(); processor.invalidate(); status.secureInput = secure
-            configureProcessor(); wake()
+            configureProcessor(); requestInputTick()
         }
         if secure { return Unmanaged.passUnretained(event) }
-        readConfiguration()
+        readConfiguration(waitingForMailbox: false)
         // Secure/session gaps must never perform delayed cleanup by rewriting input.
         if status.secureInput || !configuration.sessionActive || !status.accessibility || !status.postAccess || !hasInputAuthorization {
             return Unmanaged.passUnretained(event)
@@ -558,16 +586,19 @@ public final class InputEngine: @unchecked Sendable {
                                            stateID: event.getIntegerValueField(.eventSourceStateID),
                                            ownEvent: event.getIntegerValueField(.eventSourceUnixProcessID) == Int64(getpid()))
         let origin = configuration.inputRouting.classify(evidence, physicalBackend: configuration.physicalBackend)
-        if evidence.processID > 0 && !evidence.ownEvent &&
-            !configuration.inputRouting.producers.contains(where: { $0.processID == evidence.processID }) &&
-            !observedProducers.contains(evidence.processID) {
-            observedProducers[observedProducerNext] = evidence.processID
-            observedProducerNext = (observedProducerNext + 1) % observedProducers.count
-            producerInbox.observe(evidence.processID); notifyActivity()
+        let isMouse = MouseSelectionRewriter.handles(type)
+        if Self.shouldObserveProducer(evidence, origin: origin, routing: configuration.inputRouting,
+                                      isKeyboard: !isMouse, recentlyReported: observedProducers),
+           producerInbox.observe(evidence.processID) {
+            if origin == .unknown {
+                observedProducers[observedProducerNext] = evidence.processID
+                observedProducerNext = (observedProducerNext + 1) % observedProducers.count
+            }
+            notifyActivity()
         }
         let recipient = Int32(truncatingIfNeeded: event.getIntegerValueField(.eventTargetUnixProcessID))
-        if MouseSelectionRewriter.handles(type) {
-            let active = configuration.enabled && status.fault == nil &&
+        if isMouse {
+            let active = configuration.enabled && configuration.hostAllowsTranslation && status.fault == nil &&
                 !status.emergencyPaused && !processor.manualPassThrough
             mouseSelection.apply(to: event, origin: origin, configuration: configuration, active: active)
             return Unmanaged.passUnretained(event)
@@ -592,7 +623,7 @@ public final class InputEngine: @unchecked Sendable {
                     "synchronized=\(traceSynchronized)->\(processor.modifiers.synchronized) result=\(traceResult)"
                 appendDiagnostic(rule: "input-shortcut", application: (deliveryContext ?? configuration.context).bundleID,
                     microseconds: Double(DispatchTime.now().uptimeNanoseconds - traceStart) / 1000, detail: detail)
-                wake()
+                requestInputTick()
             }
         }
         if type == .keyDown, recipient > 0,
@@ -606,13 +637,15 @@ public final class InputEngine: @unchecked Sendable {
         // HID's default profile transports raw keys. This second stage runs only after
         // WindowServer identifies a recipient on this Mac. Never infer it from source focus.
         let destinationPhysical = !evidence.ownEvent &&
-            (configuration.destinationSemantics && evidence.processID == 0 && evidence.stateID == 1 || origin == .universalControl)
+            configuration.destinationSemantics && evidence.processID == 0 && evidence.stateID == 1
         let physical = origin == .physicalFallback || destinationPhysical
-        guard physical || { if case .remote = origin { return true }; return false }() else {
+        let incoming: Bool
+        switch origin { case .remote, .universalControl: incoming = true; default: incoming = false }
+        guard physical || incoming else {
             return Unmanaged.passUnretained(event)
         }
         traceResult = "recipient-filter"
-        defer { keyEdgeWake = true; wake() } // Coalesced work after callback, no recurring poll.
+        defer { keyEdgeWake = true; requestInputTick() } // Coalesced work after callback, no recurring poll.
         let start = DispatchTime.now().uptimeNanoseconds
         let side = Self.side(key)
         // flagsChanged describes state, not a toggle. UC's virtual HID services
@@ -620,7 +653,7 @@ public final class InputEngine: @unchecked Sendable {
         let independentRemoteFlags: Bool
         if case .remote(let index) = origin {
             independentRemoteFlags = configuration.inputRouting.producers[index].independentFlags
-        } else { independentRemoteFlags = false }
+        } else { independentRemoteFlags = origin == .universalControl }
         let down = physical || independentRemoteFlags ? side.map { Self.modifierDown($0, flags: event.flags) } : nil
         let phase: KeyPhase = type == .keyDown ? .down : type == .keyUp ? .up : .flagsChanged
         // Modifier edges and owned ups still reconcile state across missing recipients.
@@ -690,13 +723,13 @@ public final class InputEngine: @unchecked Sendable {
         case .suppress: traceResult = "suppress"; result = nil
         case .emergencyPause:
             traceResult = "emergency-pause"
-            queueReleases(); wake()
+            queueReleases(); requestInputTick()
             status.emergencyPaused = true
             configureProcessor()
             result = nil
         case .togglePassThrough:
             traceResult = "manual-pass-through"
-            queueReleases(); wake()
+            queueReleases(); requestInputTick()
             status.manualPassThrough = processor.manualPassThrough
             configureProcessor()
             result = nil
@@ -706,7 +739,7 @@ public final class InputEngine: @unchecked Sendable {
             if NativeSessionEmitter.requiresSessionRouting(ruleID) {
                 // Synchronous input delivery: no detached work, queue or timer. Policy
                 // and source validity are checked at the point of native dispatch.
-                if configuration.enabled && !status.emergencyPaused && status.fault == nil &&
+                if configuration.enabled && configuration.hostAllowsTranslation && !status.emergencyPaused && status.fault == nil &&
                     !processor.manualPassThrough && routed.validity?.isCurrent != false &&
                     !status.secureInput,
                    let output = NativeSessionEmitter.prepare(type: type, keyCode: outputKey, modifiers: outputModifiers, marker: marker) {
@@ -730,6 +763,22 @@ public final class InputEngine: @unchecked Sendable {
         let elapsed = Double(DispatchTime.now().uptimeNanoseconds - start) / 1000
         status.maxMicroseconds = max(status.maxMicroseconds, elapsed)
         return result
+    }
+
+    static func shouldObserveProducer(_ evidence: InputOriginEvidence, origin: InputSourceClass,
+                                      routing: InputRoutingSnapshot, isKeyboard: Bool,
+                                      recentlyReported: [Int32]) -> Bool {
+        guard evidence.processID > 0, !evidence.ownEvent else { return false }
+        switch origin {
+        case .remote:
+            // Discovery proves identity, not delivery. Mark the first actual
+            // keyboard event, even when a prior scan already found the host.
+            return isKeyboard && !routing.observedProducerPIDs.contains(evidence.processID)
+        case .unknown:
+            return !recentlyReported.contains(evidence.processID)
+        default:
+            return false
+        }
     }
 
     /// Restrict short-term traces to modifier edges and clipboard chords, never ordinary text.

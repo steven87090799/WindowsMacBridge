@@ -111,17 +111,19 @@ public enum InputSourceClass: Equatable, Sendable {
 }
 public struct InputRoutingSnapshot: Equatable, Sendable {
     public let producers: [RemoteProducer]
-    public init(producers: [RemoteProducer] = []) {
+    public let observedProducerPIDs: Set<Int32>
+    public init(producers: [RemoteProducer] = [], observedProducerPIDs: Set<Int32> = []) {
         var values = [RemoteProducer](); values.reserveCapacity(32)
         for p in producers.prefix(32) where p.processID > 0 && !values.contains(where: { $0.processID == p.processID }) { values.append(p) }
         self.producers = values
+        self.observedProducerPIDs = Set(values.lazy.map(\.processID).filter(observedProducerPIDs.contains))
     }
     public func classify(_ evidence: InputOriginEvidence, physicalBackend: InputBackend) -> InputSourceClass {
         if evidence.ownEvent { return .bridgeOutput }
         if let index = producers.firstIndex(where: { $0.processID == evidence.processID }) {
             // Registry revocation happens before the callback receives its next
-            // immutable snapshot. In particular, UC bypasses the remote router's
-            // second gate, so classification itself must reject a retired source.
+            // immutable snapshot. Reject retired sources before keyboard, mouse,
+            // or screenshot delivery consults their classification.
             guard producers[index].work.isCurrentWithoutWaiting else { return .unknown }
             switch producers[index].kind {
             case .remote: return .remote(index)
@@ -142,10 +144,12 @@ public final class InputProducerInbox: @unchecked Sendable {
     private let lock = NSLock()
     private var slots = [Int32](repeating: 0, count: 16)
     public init() {}
-    public func observe(_ pid: Int32) {
-        guard pid > 0, lock.try() else { return }; defer { lock.unlock() }
-        guard !slots.contains(pid), let index = slots.firstIndex(of: 0) else { return }
+    @discardableResult public func observe(_ pid: Int32) -> Bool {
+        guard pid > 0, lock.try() else { return false }; defer { lock.unlock() }
+        if slots.contains(pid) { return true }
+        guard let index = slots.firstIndex(of: 0) else { return false }
         slots[index] = pid
+        return true
     }
     public func take() -> [Int32] {
         lock.lock(); defer { lock.unlock() }
@@ -156,6 +160,7 @@ public final class InputProducerInbox: @unchecked Sendable {
 public struct SourceTranslationConfiguration: Equatable, Sendable {
     public var context = ApplicationContext()
     public var enabled = false, layoutSupported = false, finderEnabled = false, finderPermanentDeleteEnabled = false
+    public var universalControlEnabled = false
     public var textNavigationEnabled = true, altF4Enabled = false, screenshotEnabled = false
     public var winRunEnabled = false, winSettingsEnabled = false, winTaskViewEnabled = false
     public var printScreen: PrintScreenBehavior = .snipping

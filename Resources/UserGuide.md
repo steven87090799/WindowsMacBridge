@@ -4,7 +4,7 @@
 
 1. 點兩下 DMG，先正常結束舊版，把 WindowsMacBridge.app 拖進「應用程式」取代，再開啟。
 2. 預設「一般模式」：權限頁逐項列出輔助功能、輸入監控、螢幕錄製與選用的登入時啟動。先核准前兩項；需要截圖再核准螢幕錄製。每次只按一列，核准 WindowsMacBridge 後回來重新檢查；需要時正常結束並重開 App。綠燈必須經本版 App 的原生檢查，不以舊版同名開關作為依據。
-3. 本機 App、Terminal 與 IDE 套用完整 Windows 相容快捷鍵：Ctrl+C／V／A／X、S／Z／Y／F、T／W 與文字導覽等。Ctrl+C 一律複製；Terminal 使用 Ctrl+Shift+C 中斷命令。Game 與停用延伸規則的本機 Profile 也保留這四個剪貼簿快捷鍵，且不依賴 ABC／注音切換。遠端 Windows 與 VM 接收原始 Ctrl，交由 Windows 執行複製貼上。總開關關閉與暫停會停止轉換。
+3. 本機 App、Terminal 與 IDE 套用 Windows 相容快捷鍵：Ctrl+C／V／A／X、S／Z／Y／F、T／W 與文字導覽等。Ctrl+C 一律複製；Terminal 使用 Ctrl+Shift+C 中斷命令，Ctrl+D 保留給 shell。Game 與停用延伸規則的本機 Profile 也保留這四個剪貼簿快捷鍵，且不依賴 ABC／注音切換。遠端 Windows 與 VM 接收原始 Ctrl，交由 Windows 執行複製貼上。總開關關閉與暫停會停止轉換。
 4. Shift+Option+S 或 PrintScreen 框選後直接貼上圖片；⌘⇧3／⌘⇧4 也直接複製。成功複製後右下角顯示縮圖約 5 秒，滑鼠移入會保留。點圖開啟 App 內的圖片預覽，可以放大查看。關閉預覽會釋放資源，新截圖會取代舊縮圖。首次擷取可能要求螢幕錄製授權。
 
 一般模式不安裝進階 HID 背景元件、不連線 root XPC、不捕捉 IOHID、不啟用 Driver。App 使用 ad-hoc 簽章，更新可能需要重新核准目前版本；沒有 Apple 公證。不要為此關閉 Gatekeeper／SIP 或重設其他 App 的權限。
@@ -47,9 +47,10 @@ Windows 透過 Google 遠端桌面控制這台 Mac 時，在**接收端 Mac** �
 - 一般文字 App：Ctrl+B／I／U 格式、Ctrl+Shift+Z 重做、Ctrl+H 取代、Ctrl+F4 關閉文件。各 App 仍需有對應的原生命令。
 - Ctrl+Insert／Shift+Insert 使用同一組複製／貼上規則；Finder 的 Shift+Insert 也能消耗已標記的剪下移動。Ctrl+Shift+V 在一般文字 App 使用「貼上並符合樣式」、Chrome／Firefox 使用純文字貼上，Terminal 使用一般貼上。
 - 一般文字 App 的 Ctrl+上下鍵與 Ctrl+Shift+上下鍵移動／選取段落；Terminal／IDE 保留其原有上下鍵與 Ctrl+G 綁定，避免變成移動程式碼行或覆寫 shell 操作。瀏覽器與 Finder 的 Home／End 先在事件回呼之外確認焦點角色：文字欄位走行首／行尾，其餘保留原生頁面／列表 Home／End；無法確認文字焦點時不送出會啟動視窗總覽的 Ctrl+上下鍵。只查焦點角色及可編輯能力，不讀取文字或欄位值。
-- Finder：Ctrl+F／E 搜尋、Ctrl+T 新分頁、Ctrl+F4 關閉分頁、Alt+Enter 檔案資訊、Alt+D 前往資料夾。此處 Alt 依本 App 對應為 Command。
-- 瀏覽器：Ctrl+H 歷史、Ctrl+J 下載、Ctrl+K／E／Alt+D 網址／搜尋列；Ctrl+G／Shift+G 與 F3／Shift+F3 尋找下一個／上一個、F5 重新載入、Shift+F5 忽略快取、F11 全螢幕。歷史與下載依 Chrome／Firefox／Safari 選擇各自對應，不把 Chrome 專用命令套到 Terminal／IDE。
-- Chrome 系列另有 Ctrl+U 原始碼、Ctrl+Shift+O 書籤管理、Ctrl+Shift+D 全部分頁加入書籤、Ctrl+Shift+Delete 清除資料視窗、Ctrl+Shift+J／F12 開發工具。清除資料只開啟原生視窗，不自動確認刪除。
+- Finder：Ctrl+F／E 或 F3 搜尋、Ctrl+T 新分頁、Ctrl+F4 關閉分頁、Alt+Enter 檔案資訊、Alt+D 前往資料夾。Ctrl+D 與 Delete 都要確認焦點在檔案列表並有選取項目，才會把檔案移到垃圾桶。此處 Alt 依本 App 對應為 Command。
+- 瀏覽器：Ctrl+H 歷史、Ctrl+J 下載、Alt+D 選取網址列；Chrome 與 Edge 的 Ctrl+K／E 啟動網頁搜尋。Ctrl+G／Shift+G 與 F3／Shift+F3 尋找下一個／上一個、F5 重新載入、Shift+F5 忽略快取、F11 全螢幕。其他瀏覽器的對應依各 App 規則。
+- Chrome 系列另有 Ctrl+U 原始碼、Ctrl+Shift+O 書籤管理、Ctrl+Shift+D 全部分頁加入書籤、Ctrl+Shift+Delete 清除資料視窗、Ctrl+Shift+J／F12 開發工具。Chrome 正式版、Beta、Dev 與 Canary 的 Ctrl+Shift+C 開啟開發工具的元素檢查。清除資料只開啟原生視窗，不自動確認刪除。
+- 從 Mac 操作遠端 Windows 時，已辨識的 Chrome 遠端桌面獨立網頁 App 預設保留原始按鍵。普通 Chrome 分頁共用一組 App 規則，無法獨立辨識其中的遠端工作階段。
 - Google host「自動」模式接受明確的 Alt+F4／Alt+PrintScreen；其餘已是 Command 的輸入保留 Mac 原生語意。若 Windows 客戶端需要完整 Alt+D 等規則，將該來源明確設為「原始 Windows 按鍵」。Windows 端未傳送到 Mac 的組合，接收端無法補回。
 
 以上是程式支援範圍；本機、Google 遠端桌面、Apple 螢幕共享與通用控制仍須各自實機驗收，不能從規則測試推論所有 App 的行為。

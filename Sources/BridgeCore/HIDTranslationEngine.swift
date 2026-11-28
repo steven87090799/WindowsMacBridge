@@ -246,10 +246,7 @@ public struct HIDTranslationEngine: Sendable {
             if key == 7 { return nil }
         }
         if let extra = WindowsShortcutExtensions.browserRule(key: key, modifiers: flags, context: context) { return extra }
-        if context.isBrowser || context.mode == .terminal || context.mode == .ide {
-            let browser = RuleEngine.browserCommandAlt
-            if let rule = browser.match(keyCode: key, modifiers: flags) { return rule }
-        }
+        if let rule = WindowsShortcutExtensions.legacyBrowserRule(key: key, modifiers: flags, context: context) { return rule }
         if textNavigationEnabled,
            let rule = TextNavigationPolicy.match(key: key, modifiers: flags, context: context) { return rule }
         if let rule = WindowsShortcutExtensions.generalRule(key: key, modifiers: flags, context: context) { return rule }
@@ -306,8 +303,10 @@ public struct HIDTranslationEngine: Sendable {
             }
         }
         var rule: ShortcutRule?
+        // In per-device mode the helper may emit Finder's keyboard equivalents,
+        // but cannot authorize clipboard actions. Keep native editing equivalents.
         let clipboard = !transportOnly && !manualPassThrough && !emergencyPaused && page == 7 && Int(usage) < HIDKeyMap.carbon.count
-            ? HIDKeyMap.carbon[Int(usage)].flatMap { ClipboardShortcutPolicy.match(key: $0, modifiers: flags, context: context, finderEnabled: finderEnabled) } : nil
+            ? HIDKeyMap.carbon[Int(usage)].flatMap { ClipboardShortcutPolicy.match(key: $0, modifiers: flags, context: context, finderEnabled: finderEnabled && actionsEnabled) } : nil
         if (local || transportOnly || clipboard != nil) && !waitingForNeutral, page == 7, Int(usage) < HIDKeyMap.carbon.count, let key = HIDKeyMap.carbon[Int(usage)] {
             if local && actionsEnabled && screenshotEnabled, (key != 105 || usage == 0x46),
                let kind = WindowsScreenshotShortcuts.match(key: key, modifiers: flags,
