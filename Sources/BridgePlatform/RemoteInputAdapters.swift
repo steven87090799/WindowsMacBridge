@@ -213,7 +213,7 @@ public struct RemoteSourceStatus: Equatable, Identifiable, Sendable {
     /// Remote Desktop's host is a daemon that NSWorkspace never reports.
     private var exitSources: [Int32: any DispatchSourceProcess] = [:]
     private var preferences: [RemoteSourcePreference] = []
-    private var pending = [Int32]()
+    private var pending = [InputProducerInbox.Observation]()
     private var active = false, resolving = false
     private var epoch: UInt64 = 0, revision: UInt64 = 0
     private var discoveryRequested = false
@@ -248,17 +248,23 @@ public struct RemoteSourceStatus: Equatable, Identifiable, Sendable {
     }
     public func discover() { guard active else { return }; discoveryRequested = true; maintain([]) }
     public func maintain(_ observedPIDs: [Int32]) {
+        maintain(observations: observedPIDs.map { .init(processID: $0, isKeyboard: true) })
+    }
+    public func maintain(observations: [InputProducerInbox.Observation]) {
         guard active else { return }
         var changed = false
         // Fallback for a missed exit event; the exit sources are the primary signal.
         for i in entries.indices.reversed() where RemoteProcessResolver.birth(entries[i].identity.pid) != entries[i].identity.birth {
-            unwatch(entries[i].identity.pid)
-            entries[i].producer.work.invalidate(); entries.remove(at: i); changed = true
+            retireEntry(at: i)
+            changed = true
         }
-        for pid in observedPIDs.prefix(16) where pid != ProcessInfo.processInfo.processIdentifier {
+        for observation in observations.prefix(16) where observation.processID != ProcessInfo.processInfo.processIdentifier {
+            let pid = observation.processID
             if let i = entries.firstIndex(where: { $0.identity.pid == pid }) {
-                if !entries[i].observed { entries[i].observed = true; changed = true }
-            } else if pending.count < 16 && !pending.contains(pid) { pending.append(pid) }
+                if observation.isKeyboard && !entries[i].observed { entries[i].observed = true; changed = true }
+            } else if let i = pending.firstIndex(where: { $0.processID == pid }) {
+                if observation.isKeyboard { pending[i] = observation }
+            } else if pending.count < 16 { pending.append(observation) }
         }
         if changed { publish() }
         guard !resolving, !pending.isEmpty || discoveryRequested else { return }
@@ -267,25 +273,47 @@ public struct RemoteSourceStatus: Equatable, Identifiable, Sendable {
         Task { [weak self] in
             let result = await Task.detached(priority: .utility) {
                 var ids = [Int32]()
-                for pid in (discover ? RemoteProcessResolver.discover() : []) + requested where !ids.contains(pid) {
+                for pid in requested.map(\.processID) + (discover ? RemoteProcessResolver.discover() : []) where !ids.contains(pid) {
                     ids.append(pid); if ids.count == 32 { break }
                 }
                 return ids.compactMap { RemoteProcessResolver.identity($0) }
             }.value
             guard let self else { return }; self.resolving = false
             guard self.active && self.epoch == jobEpoch else { self.maintain([]); return }
+            let keyboardPIDs = Set(requested.filter(\.isKeyboard).map(\.processID))
             for identity in result where RemoteProcessResolver.birth(identity.pid) == identity.birth {
-                guard !self.entries.contains(where: { $0.identity.pid == identity.pid }), self.entries.count < 32 else { continue }
-                let adapter = RemoteAdapterCatalog.classify(identity)
-                let producer = self.producer(identity, adapter: adapter)
-                // Armed before publication; a producer that already exited (or whose
-                // PID was reused) is rejected rather than tracked without a signal.
-                guard self.watch(identity) else { producer.work.invalidate(); continue }
-                self.entries.append(.init(identity: identity, adapter: adapter,
-                                          producer: producer, observed: requested.contains(identity.pid)))
+                self.register(identity, observedKeyboard: keyboardPIDs.contains(identity.pid))
             }
             self.publish(); self.maintain([])
         }
+    }
+    private func register(_ identity: RemoteProcessIdentity, observedKeyboard: Bool) {
+        if let i = entries.firstIndex(where: { $0.identity.pid == identity.pid }) {
+            if entries[i].identity.birth == identity.birth {
+                if observedKeyboard { entries[i].observed = true }
+                return
+            }
+            retireEntry(at: i)
+        }
+        let adapter = RemoteAdapterCatalog.classify(identity)
+        let source = producer(identity, adapter: adapter)
+        var replacement: Int?
+        if entries.count >= 32 {
+            // The bounded discovery list may already contain uncalibrated candidates.
+            guard source.confidence == .known || source.semantics != .automatic,
+                  let i = entries.firstIndex(where: { $0.producer.confidence != .known && $0.producer.semantics == .automatic }) else { return }
+            replacement = i
+        }
+        // Confirm the new watch before displacing a live candidate. A delayed
+        // exit for a reused PID must leave the replacement process's watch intact.
+        guard watch(identity) else { return }
+        if let replacement { retireEntry(at: replacement) }
+        entries.append(.init(identity: identity, adapter: adapter, producer: source, observed: observedKeyboard))
+    }
+    private func retireEntry(at index: Int) {
+        let entry = entries.remove(at: index)
+        entry.producer.work.invalidate()
+        unwatch(entry.identity.pid)
     }
     private func watch(_ identity: RemoteProcessIdentity) -> Bool {
         let pid = identity.pid, birth = identity.birth
@@ -304,10 +332,8 @@ public struct RemoteSourceStatus: Equatable, Identifiable, Sendable {
         exitSources.removeValue(forKey: pid)?.cancel()
     }
     private func producerExited(pid: Int32, birth: UInt64) {
-        unwatch(pid)
         guard let index = entries.firstIndex(where: { $0.identity.pid == pid && $0.identity.birth == birth }) else { return }
-        entries[index].producer.work.invalidate()
-        entries.remove(at: index)
+        retireEntry(at: index)
         publish()
     }
     var watchedProducerCount: Int { exitSources.count }

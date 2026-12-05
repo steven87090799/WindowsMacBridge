@@ -185,7 +185,6 @@ public struct ScreenshotStatus: Equatable, Sendable {
     private var source: CFRunLoopSource?
     private var nativeTap: CFMachPort?
     private var nativeSource: CFRunLoopSource?
-    private var nativeMapping = NativeScreenshotMapping()
     private var nativeRecovery = RecoveryPolicy()
     private var nativeTapGeneration: UInt64 = 0
     private var nativeRecoveryQueued: UInt64?
@@ -208,7 +207,7 @@ public struct ScreenshotStatus: Equatable, Sendable {
     private let driver: any ScreenshotCaptureDriving
     private let validatesNativeContext: Bool
     private var permissionRequested = false
-    private var nativeHeld = [(UInt16, Int32)?](repeating: nil, count: 4)
+    private var nativeHeld = NativeScreenshotPresses()
     private let captureDirectoryOverride: URL?
     private let authorization: @MainActor () -> Bool
     private let clipboard: NSPasteboard
@@ -223,7 +222,7 @@ public struct ScreenshotStatus: Equatable, Sendable {
     private let textRecognitionEnabled: Bool
     private let prepareImage: @Sendable (URL) -> Result<ScreenshotImagePayload, ScreenshotFailure>
     private let captureTimeout: TimeInterval
-    private var pendingNativeURL: URL?
+    private var pendingNative: (url: URL, source: SourceWorkToken?)?
     private var nativeFileJob = false
     private var nativeSelectionOutstanding = false
     private var nativeSelectionCancelled = false
@@ -276,7 +275,7 @@ public struct ScreenshotStatus: Equatable, Sendable {
         } else {
             dismissPreview()
             if nativeSelectionOutstanding { nativeSelectionCancelled = true }
-            pendingNativeURL = nil
+            pendingNative = nil
             activeJob?.cancel(.policyCancelled)
             processing?.cancel(); jobTimer?.cancel(); jobTimer = nil
             destroyTap()
@@ -288,7 +287,8 @@ public struct ScreenshotStatus: Equatable, Sendable {
     }
 
     public func applyRuntimePolicy(_ policy: RuntimePolicySnapshot, windowsKey: WindowsKeyModifier,
-                                   printScreen: PrintScreenBehavior) {
+                                   printScreen: PrintScreenBehavior,
+                                   hardwareFlags: @autoclosure () -> CGEventFlags = CGEventSource.flagsState(.hidSystemState)) {
         guard runtimePolicy != policy || shortcut.windowsKeyModifier != windowsKey || shortcut.printScreenBehavior != printScreen else { return }
         let sameScreenshotKeys = shortcut.windowsKeyModifier == windowsKey && shortcut.printScreenBehavior == printScreen
         let nativeContinuity = sameScreenshotKeys && policy.permitsScreenshots &&
@@ -307,7 +307,7 @@ public struct ScreenshotStatus: Equatable, Sendable {
             }
         }
         runtimePolicy = policy; policyEpoch = policy.generation
-        if !nativeContinuity { pendingNativeURL = nil }
+        if !nativeContinuity { pendingNative = nil }
         if !preserveNativeJob {
             activeJob?.cancel(.policyCancelled)
             processing?.cancel(); jobTimer?.cancel(); jobTimer = nil
@@ -317,7 +317,7 @@ public struct ScreenshotStatus: Equatable, Sendable {
         shortcut.windowsKeyModifier = windowsKey; shortcut.printScreenBehavior = printScreen
         setEnabled(policy.permitsScreenshots)
         if enabled && policy.input.backend == .eventTap && tap == nil { performVerification(reason: "執行政策變更") }
-        awaitingNeutral = !InputEngine.modifiers(CGEventSource.flagsState(.hidSystemState)).isEmpty
+        awaitingNeutral = !InputEngine.modifiers(hardwareFlags()).isEmpty
         if policy.input.backend == .deviceHID { destroyTap() }
 
     }
@@ -326,6 +326,9 @@ public struct ScreenshotStatus: Equatable, Sendable {
     /// can never be mistaken for an uncaptured keyboard's Alt+Shift+S by a second tap.
     public func applyInputRouting(_ routing: InputRoutingSnapshot) {
         inputRouting = routing
+        nativeHeld.discardRevokedSources()
+        if !enabled && nativeTap != nil && nativeHeld.isEmpty { destroyNativeTap() }
+        if pendingNative?.source?.isCurrent == false { pendingNative = nil }
         if sourceJob?.validForAsyncWork == false {
             dismissPreview()
             activeJob?.cancel(.policyCancelled); processing?.cancel(); capture.invalidate()
@@ -357,7 +360,7 @@ public struct ScreenshotStatus: Equatable, Sendable {
     }
     public func cancelCapture() {
         guard capture.hasActiveCapture else { return }
-        capture.invalidate(); pendingNativeURL = nil
+        capture.invalidate(); pendingNative = nil
         activeJob?.cancel(.userCancelled); processing?.cancel()
         jobTimer?.cancel(); jobTimer = nil
         setStatus(issue: nil, result: "已取消；原剪貼簿保留")
@@ -365,7 +368,7 @@ public struct ScreenshotStatus: Equatable, Sendable {
 
     public func stop() {
         dismissPreview()
-        pendingNativeURL = nil
+        pendingNative = nil
         destroyTap()
         destroyNativeTap()
         shortcut.reset()
@@ -510,20 +513,15 @@ public struct ScreenshotStatus: Equatable, Sendable {
         if !KeyboardEventTapCoverage.currentProcessIsVerified(tap: tap) { destroyNativeTap() }
     }
     private func destroyNativeTap(keepReleases: Bool = false) {
-        if keepReleases && (nativeMapping.hasHeldKeys || nativeHeld.contains(where: { $0 != nil })) { return }
+        if keepReleases && !nativeHeld.isEmpty { return }
         nativeTapGeneration &+= 1
-        nativeHeld = [(UInt16, Int32)?](repeating: nil, count: 4)
-        for key in nativeMapping.reset() where CGPreflightPostEventAccess() {
-            if let event = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: false) {
-                event.setIntegerValueField(.eventSourceUserData, value: EventRewriter.generatedEventMarker)
-                event.post(tap: .cgSessionEventTap)
-            }
-        }
+        nativeHeld = NativeScreenshotPresses()
         if let nativeTap { CGEvent.tapEnable(tap: nativeTap, enable: false); CFMachPortInvalidate(nativeTap) }
         if let nativeSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), nativeSource, .commonModes) }
         nativeTap = nil; nativeSource = nil
     }
-    private func handleNativeShortcut(_ type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+    func handleNativeShortcut(_ type: CGEventType, event: CGEvent,
+                              secureInput: @autoclosure () -> Bool = IsSecureEventInputEnabled()) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             // Recovery runs outside the keyboard callback; no repeated timer.
             let generation = nativeTapGeneration
@@ -545,36 +543,31 @@ public struct ScreenshotStatus: Equatable, Sendable {
         guard !EventRewriter.isGeneratedByBridge(event) else {
             return Unmanaged.passUnretained(event)
         }
-        if type == .flagsChanged {
-            if InputEngine.modifiers(event.flags).isEmpty { awaitingNeutral = false }
-            return Unmanaged.passUnretained(event)
-        }
-        guard type == .keyDown || type == .keyUp else { return Unmanaged.passUnretained(event) }
+        guard type == .flagsChanged || type == .keyDown || type == .keyUp else { return Unmanaged.passUnretained(event) }
         let key = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
-        guard key == 1 || key == 105 || key == 20 || key == 21 else { return Unmanaged.passUnretained(event) }
+        guard type == .flagsChanged || key == 1 || key == 105 || key == 20 || key == 21 else { return Unmanaged.passUnretained(event) }
         let evidence = InputOriginEvidence(processID: Int32(truncatingIfNeeded: event.getIntegerValueField(.eventSourceUnixProcessID)),
                                            stateID: event.getIntegerValueField(.eventSourceStateID))
+        if type == .flagsChanged {
+            // The policy transition sampled HID state. Only its own release can clear it.
+            if evidence.isSystemHID && InputEngine.modifiers(event.flags).isEmpty { awaitingNeutral = false }
+            return Unmanaged.passUnretained(event)
+        }
         let origin = inputRouting.classify(evidence, physicalBackend: runtimePolicy?.input.backend ?? .eventTap)
-        let trusted: Bool
+        let captureSource: SourceWorkToken?
         switch origin {
-        case .physicalFallback, .universalControl: trusted = true
-        case .virtualPassThrough: trusted = evidence.processID == 0 && evidence.stateID == 1 && runtimePolicy?.input.backend == .deviceHID
-        default: trusted = false
+        case .physicalFallback: captureSource = nil
+        case .universalControl:
+            guard let producer = inputRouting.producers.first(where: { $0.processID == evidence.processID }) else {
+                return Unmanaged.passUnretained(event)
+            }
+            captureSource = .init(producer: producer)
+        case .virtualPassThrough where evidence.isSystemHID && runtimePolicy?.input.backend == .deviceHID:
+            captureSource = nil
+        default: return Unmanaged.passUnretained(event)
         }
         let scope = BackendCapabilities.eventTap.supports(runtimePolicy?.input.deviceScope ?? .allKeyboards, preferences: physicalPreferences)
-        let allowed = enabled && captureAllowed && trusted && scope && !awaitingNeutral && !IsSecureEventInputEnabled()
         let flags = InputEngine.modifiers(event.flags)
-        if let index = nativeHeld.firstIndex(where: { $0?.0 == key && $0?.1 == evidence.processID }) {
-            if type == .keyUp {
-                nativeHeld[index] = nil
-                if !enabled && !nativeHeld.contains(where: { $0 != nil }) {
-                    DispatchQueue.main.async { [weak self] in self?.destroyNativeTap() }
-                }
-            }
-            return nil // Only consume our own paired release/repeat.
-        }
-        guard type == .keyDown, allowed,
-              event.getIntegerValueField(.keyboardEventAutorepeat) == 0 else { return Unmanaged.passUnretained(event) }
         let kind: ScreenshotKind?
         if (key == 20 || key == 21) && flags == [.command, .shift] {
             kind = key == 20 ? .fullScreen : .region
@@ -582,13 +575,22 @@ public struct ScreenshotStatus: Equatable, Sendable {
             kind = WindowsScreenshotShortcuts.match(key: key, modifiers: flags,
                 windowsKey: shortcut.windowsKeyModifier, printScreen: shortcut.printScreenBehavior)
         } else { kind = nil } // Windows chords have their own paired shortcut ledger.
-        guard let kind, DestinationSemanticPolicy.acceptsScreenshotDelivery(
-            target: Int32(truncatingIfNeeded: event.getIntegerValueField(.eventTargetUnixProcessID)),
-            foreground: runtimePolicy?.input.foreground.processID ?? 0, kind: kind),
-            let index = nativeHeld.firstIndex(where: { $0 == nil }) else { return Unmanaged.passUnretained(event) }
-        nativeHeld[index] = (key, evidence.processID)
-        if let token = capture.begin() {
-            sourceJob = nil; nativeFileJob = false
+        let target = Int32(truncatingIfNeeded: event.getIntegerValueField(.eventTargetUnixProcessID))
+        let foreground = runtimePolicy?.input.foreground.processID ?? 0
+        let localDelivery = kind.map { DestinationSemanticPolicy.acceptsScreenshotDelivery(
+            target: target, foreground: foreground, kind: $0) } ?? false
+        let allowed = enabled && captureAllowed && scope && !awaitingNeutral && localDelivery && !secureInput()
+        let decision = nativeHeld.handle(key: key, evidence: evidence, source: captureSource, isDown: type == .keyDown,
+            isRepeat: event.getIntegerValueField(.keyboardEventAutorepeat) != 0, allowsCapture: allowed)
+        if !enabled && nativeHeld.isEmpty {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.enabled, self.nativeHeld.isEmpty else { return }
+                self.destroyNativeTap()
+            }
+        }
+        if decision == .passThrough { return Unmanaged.passUnretained(event) }
+        if decision == .capture, let kind, let token = capture.begin() {
+            sourceJob = captureSource; nativeFileJob = false
             DispatchQueue.main.async { [weak self] in self?.beginCapture(token, kind: kind) }
         }
         return nil
@@ -737,9 +739,9 @@ public struct ScreenshotStatus: Equatable, Sendable {
             if activeDestination == url { activeDestination = nil }
             if textJobToken == token { textJobToken = nil }
             updateWorkStatus()
-            if let pending = pendingNativeURL {
-                pendingNativeURL = nil
-                acceptNativeScreenshot(pending)
+            if let pending = pendingNative {
+                pendingNative = nil
+                acceptNativeScreenshot(pending.url, source: pending.source)
             }
         }
         // A late completion of an older job must not drop the current job's handle.
@@ -873,7 +875,7 @@ public struct ScreenshotStatus: Equatable, Sendable {
         guard !nativeSelectionCancelled else { nativeSelectionOutstanding = false; return }
         nativeSelectionOutstanding = false
         guard enabled, captureAllowed, source?.validForAsyncWork ?? true else { return }
-        guard let token = capture.begin() else { pendingNativeURL = url; return }
+        guard let token = capture.begin() else { pendingNative = (url, source); return }
         textJobToken = nil
         sourceJob = source; nativeFileJob = true; jobKind = .fullScreen
         scheduleCaptureTimeout(token)

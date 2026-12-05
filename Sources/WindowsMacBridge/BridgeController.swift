@@ -331,7 +331,7 @@ import IOKit.hid
     func refreshEngineStatus() { tick() }
     private func tick() {
         engine.maintain()
-        remoteRegistry.maintain(engine.producerInbox.take())
+        remoteRegistry.maintain(observations: engine.producerInbox.takeObservations())
         for pid in engine.recipientInbox.take() {
             if let app = NSRunningApplication(processIdentifier: pid),
                let value = applicationContext(app), value.processID == pid {

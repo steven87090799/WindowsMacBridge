@@ -6,7 +6,7 @@ WindowsMacBridge brings Windows-style shortcuts, Finder actions and screenshot c
 
 | 我要做什麼 | 從這裡開始 |
 | --- | --- |
-| 下載與安裝 | [目前正式發行版](https://github.com/steven87090799/WindowsMacBridge/releases/latest)、[build 69 預覽版](https://github.com/steven87090799/WindowsMacBridge/releases/tag/v1.0.3-preview.69)、[操作指南](Resources/UserGuide.md) |
+| 下載與安裝 | [目前正式發行版](https://github.com/steven87090799/WindowsMacBridge/releases/latest)、[1.0.4 預覽版](https://github.com/steven87090799/WindowsMacBridge/releases/tag/v1.0.4-preview.1)、[操作指南](Resources/UserGuide.md) |
 | 在 M 系列 Mac 從原始碼建置 | [Build 與封裝](Docs/Build.md) |
 | 自行做 Intel 版 | [Intel x86_64 移植步驟](Docs/IntelPorting.md) |
 | 了解程式、測試或提交修改 | [架構與原始碼索引](Docs/Architecture.md)、[貢獻指南](CONTRIBUTING.md)、[給程式助理的注意事項](AGENTS.md) |
@@ -15,6 +15,7 @@ WindowsMacBridge brings Windows-style shortcuts, Finder actions and screenshot c
 
 | 版本 | 可取得的內容 |
 | --- | --- |
+| **v1.0.4 預覽（build 70）** | [Apple Silicon ZIP／DMG 與發行說明](https://github.com/steven87090799/WindowsMacBridge/releases/tag/v1.0.4-preview.1)。包含 Finder 剪下貼上、遠端輸入、截圖、通知與 HID SDK 建置修正。[實機驗收清單](Docs/ReleaseHardwareChecklist.md) |
 | **v1.0.3（build 69）** | [最新正式版的 Apple M 系列 ZIP／DMG、更新說明與待驗收項目](https://github.com/steven87090799/WindowsMacBridge/releases/tag/v1.0.3)。包含 Ctrl 多選、Finder 文字導覽、瀏覽器快捷鍵和遠端通道修正。 |
 | **v1.0.3 預覽（build 69）** | [原預覽發行](https://github.com/steven87090799/WindowsMacBridge/releases/tag/v1.0.3-preview.69)，與 v1.0.3 正式版使用相同的安裝檔。 |
 | **v1.0.2（build 66）** | [上一個正式版的 arm64 ZIP／DMG](https://github.com/steven87090799/WindowsMacBridge/releases/tag/v1.0.2)。含背景當機修正與有界自動復原。[發行說明](Docs/ReleaseNotes-1.0.2.md) |

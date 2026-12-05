@@ -163,6 +163,11 @@ public struct RemoteSourceRouter: Sendable {
             event.modifiers = slots[index]!.processor.modifiers.aggregate
         }
         if !universalControl {
+            // Mixed-source flags cannot enable a shortcut, but an explicit Command
+            // must still protect a native chord if its modifier edge was missed.
+            if producer.semantics != .windows && original.modifiers.contains(.command) && !event.modifiers.contains(.command) {
+                event.allowsTranslation = false
+            }
             event.allowsTranslation = event.allowsTranslation && allowsTranslation(event, from: producer)
         }
         if universalControl, slots[index]!.fresh, event.phase == .flagsChanged, let side = event.modifierSide,
@@ -192,8 +197,7 @@ public struct RemoteSourceRouter: Sendable {
             }
             if !event.modifiers.contains(.command) { slots[index]!.appSwitchHeld = false }
         }
-        return .init(decision, validity: .init(origin: producer.work, frame: slots[index]!.frame,
-                                              producerProcessID: producer.processID, producerSession: producer.session))
+        return .init(decision, validity: .init(producer: producer, frame: slots[index]!.frame))
     }
     private static func allowsAutomaticWindowsRules(_ producer: RemoteProducer) -> Bool {
         producer.confidence == .known &&

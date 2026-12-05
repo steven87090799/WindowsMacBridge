@@ -6,6 +6,24 @@ import BridgeCore
 @testable import BridgePlatform
 
 struct ScreenshotShortcutTests {
+    @Test func nativeScreenshotPairsOnlyItsSourceAndAcceptsAFreshPressAfterMissingUp() {
+        let a = InputOriginEvidence(processID: 11, stateID: 0)
+        let b = InputOriginEvidence(processID: 11, stateID: 1)
+        let origin = SourceWorkGate()
+        let source = SourceWorkToken(origin: origin, frame: .init())
+        var held = NativeScreenshotPresses()
+        #expect(held.handle(key: 21, evidence: a, source: source, isDown: true, isRepeat: false, allowsCapture: true) == .capture)
+        #expect(held.handle(key: 21, evidence: b, source: source, isDown: false, isRepeat: false, allowsCapture: false) == .passThrough)
+        #expect(held.handle(key: 21, evidence: a, source: source, isDown: true, isRepeat: true, allowsCapture: false) == .suppress)
+        #expect(held.handle(key: 21, evidence: a, source: source, isDown: true, isRepeat: false, allowsCapture: false) == .passThrough)
+        #expect(held.handle(key: 21, evidence: a, source: source, isDown: false, isRepeat: false, allowsCapture: false) == .passThrough)
+        #expect(held.isEmpty)
+        #expect(held.handle(key: 20, evidence: a, source: source, isDown: true, isRepeat: false, allowsCapture: true) == .capture)
+        origin.invalidate()
+        held.discardRevokedSources()
+        #expect(held.isEmpty)
+        #expect(held.handle(key: 20, evidence: a, source: source, isDown: true, isRepeat: false, allowsCapture: true) == .passThrough)
+    }
     private func nativeEvent(isDown: Bool) throws -> CGEvent {
         let source = try #require(CGEventSource(stateID: .privateState))
         return try #require(CGEvent(keyboardEventSource: source, virtualKey: 1, keyDown: isDown))

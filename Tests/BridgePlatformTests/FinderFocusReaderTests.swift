@@ -26,6 +26,19 @@ struct FinderFocusReaderTests {
         #expect(classify([Node(role: kAXOutlineRole), Self.scroll, Self.split, Self.window]) == .folder)
         #expect(classify([Node(role: kAXListRole), Self.scroll, Self.window]) == .folder)
     }
+    @Test func selectedFinderIconCanIdentifyAFileWithoutAnAXURL() {
+        let icon = Node(role: "AXCollection", identifier: "IconView", selectedItemRole: kAXImageRole)
+        #expect(classify([icon, Self.scroll, Self.window]) == .files)
+        #expect(classify([Node(role: kAXTextFieldRole), icon, Self.scroll, Self.window]) == .text)
+        #expect(classify([icon, Self.window]) == .unknown)
+        var otherCollection = icon
+        otherCollection.identifier = "OtherView"
+        #expect(classify([otherCollection, Self.scroll, Self.window]) == .folder)
+        var empty = icon
+        empty.selectedItemRole = ""
+        #expect(classify([empty, Self.scroll, Self.window]) == .folder)
+    }
+
     @Test func searchRenameAndGoToFieldsAreText() {
         let search = Node(role: kAXTextFieldRole, subrole: kAXSearchFieldSubrole)
         #expect(classify([search, Node(role: kAXToolbarRole), Self.window]) == .text)

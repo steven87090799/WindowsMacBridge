@@ -54,10 +54,23 @@ struct EngineWakePolicyTests {
         let evidence = InputOriginEvidence(processID: 7, stateID: 0)
         let discovered = InputRoutingSnapshot(producers: [host])
         let observed = InputRoutingSnapshot(producers: [host], observedProducerPIDs: [7])
+        let pointer = InputEngine.ProducerReport(observation: .init(processID: 7, isKeyboard: false), time: 10)
         for (snapshot, keyboard, expected) in [(discovered, true, true), (discovered, false, false), (observed, true, false)] {
             let origin = snapshot.classify(evidence, physicalBackend: .eventTap)
             #expect(InputEngine.shouldObserveProducer(evidence, origin: origin, routing: snapshot,
-                isKeyboard: keyboard, recentlyReported: [7]) == expected)
+                isKeyboard: keyboard, recentlyReported: [pointer], now: 10) == expected)
         }
+        #expect(InputEngine.shouldObserveProducer(evidence, origin: .unknown, routing: .init(),
+            isKeyboard: true, recentlyReported: [pointer], now: 10))
+        #expect(!InputEngine.shouldObserveProducer(evidence, origin: .unknown, routing: .init(),
+            isKeyboard: false, recentlyReported: [pointer], now: 10))
+        #expect(InputEngine.shouldObserveProducer(evidence, origin: .unknown, routing: .init(),
+            isKeyboard: false, recentlyReported: [pointer], now: 13))
+        let inbox = InputProducerInbox()
+        #expect(inbox.observe(7, isKeyboard: false))
+        #expect(inbox.observe(8, isKeyboard: false))
+        #expect(inbox.observe(8, isKeyboard: true))
+        #expect(inbox.observe(8, isKeyboard: false))
+        #expect(inbox.takeObservations() == [.init(processID: 7, isKeyboard: false), .init(processID: 8, isKeyboard: true)])
     }
 }

@@ -8,6 +8,13 @@ void WMBWorkGateDestroy(WMBWorkGate *gate);
 bool WMBWorkGateIsCurrent(const WMBWorkGate *gate);
 void WMBWorkGateInvalidate(WMBWorkGate *gate);
 
+typedef struct WMBDeferredSignals WMBDeferredSignals;
+WMBDeferredSignals *WMBDeferredSignalsCreate(void);
+void WMBDeferredSignalsDestroy(WMBDeferredSignals *signals);
+bool WMBDeferredSignalsOffer(WMBDeferredSignals *signals, uint32_t bits);
+uint32_t WMBDeferredSignalsTake(WMBDeferredSignals *signals);
+uint32_t WMBDeferredSignalsInvalidate(WMBDeferredSignals *signals);
+
 typedef struct WMBClipboardIntent WMBClipboardIntent;
 WMBClipboardIntent *WMBClipboardIntentCreate(void);
 void WMBClipboardIntentDestroy(WMBClipboardIntent *intent);

@@ -21,6 +21,25 @@ struct BoundedLoggerTests {
 }
 
 struct DeferredSignalMailboxTests {
+    @Test func simultaneousProducersKeepEverySignalUntilTheDrain() async {
+        let mailbox = DeferredSignalMailbox()
+        for _ in 0..<24 {
+            let schedules = await withTaskGroup(of: Bool.self, returning: Int.self) { group in
+                for index in 0..<32 {
+                    group.addTask { mailbox.offer(UInt32(1) << index) }
+                }
+                var count = 0
+                for await scheduled in group where scheduled { count += 1 }
+                return count
+            }
+            #expect(schedules == 1)
+            #expect(mailbox.take() == UInt32.max)
+        }
+        #expect(mailbox.offer(1))
+        #expect(mailbox.invalidate() == 1)
+        #expect(!mailbox.offer(2))
+        #expect(mailbox.take() == 2)
+    }
     @Test func notificationStormSchedulesOnlyOneDrainAndInvalidationDropsOldSignals() {
         let mailbox = DeferredSignalMailbox()
         var schedules = 0

@@ -415,8 +415,8 @@ struct SettingsView: View {
         case .ide: "IDE 整個 App 共用完整 Windows 相容快捷鍵，包含儲存、復原／重做、搜尋、分頁與文字導覽。"
         case .remoteWindows: "讓遠端 Client 收到原按鍵，停止本機翻譯、系統動作與輸入法守護。Windows 或 Mac 目標都適用；本 App 無法從 Client 的前景程序判斷連線目標，也不替 Client 設定轉送。"
         case .virtualMachine: "讓 VM 接收原按鍵，停止本機翻譯與輸入法切換；VM 是否捕捉 Alt+Tab 由虛擬機軟體控制。"
-        case .game: "讓遊戲接收原按鍵，停止本機翻譯及輸入法切換，避免改動遊戲控制。"
-        case .disabled: "此 App 不套用任何本機翻譯或輸入法守護，適用未知或希望完全維持原生行為的 App。"
+        case .game: "保留 Ctrl+C／X／V／A 的複製、剪下、貼上與全選，其餘按鍵交給遊戲，並暫停輸入法守護。"
+        case .disabled: "只保留基本複製、剪下、貼上與全選，停用這個 App 的延伸快捷鍵與輸入法守護。"
         }
     }
 

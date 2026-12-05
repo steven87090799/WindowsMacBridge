@@ -1,13 +1,26 @@
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import hashlib
 import os
 import re
+import shutil
 import subprocess
 import tarfile
 import tempfile
 import unittest
 ROOT = Path(__file__).resolve().parents[2]
 class SDKBuildTests(unittest.TestCase):
+    def make_checkout(self, root, cache, checksum):
+        scripts = root/'scripts'
+        scripts.mkdir(parents=True)
+        (root/'Tools/HIDBackend').mkdir(parents=True)
+        script = (ROOT/'scripts/prepare-hid-backend.sh').read_text().replace(
+            'bridge_cache="$HOME/Library/Caches/WindowsMacBridge/HIDSDK/$bridge_revision"', f'bridge_cache="{cache}"')
+        entry = scripts/'prepare-hid-backend.sh'
+        entry.write_text(re.sub(r'^bridge_checksum=[0-9a-f]+$', 'bridge_checksum='+checksum, script, flags=re.MULTILINE))
+        shutil.copy2(ROOT/'scripts/publish-hid-sdk.py', scripts/'publish-hid-sdk.py')
+        return entry
+
     def test_verified_marker_does_not_bypass_archive_integrity(self):
         with tempfile.TemporaryDirectory(prefix='wmb-sdk-') as d:
             root = Path(d); (root/'scripts').mkdir(); (root/'Tools/HIDBackend').mkdir(parents=True)
@@ -26,7 +39,6 @@ class SDKBuildTests(unittest.TestCase):
     def test_retry_replaces_old_partial_cache_only_after_verified_download(self):
         with tempfile.TemporaryDirectory(prefix='wmb-sdk-retry-') as directory:
             root = Path(directory)
-            (root/'scripts').mkdir(); (root/'Tools/HIDBackend').mkdir(parents=True)
             cache = root/'cache'; cache.mkdir()
             archive = cache/'source.tar.gz'; archive.write_bytes(b'interrupted by an older script')
             sdk = root/'sdk-test-contents'
@@ -37,10 +49,7 @@ class SDKBuildTests(unittest.TestCase):
             with tarfile.open(download, 'w:gz') as tar:
                 tar.add(sdk, arcname='sdk')
             checksum = hashlib.sha256(download.read_bytes()).hexdigest()
-            script = (ROOT/'scripts/prepare-hid-backend.sh').read_text().replace(
-                'bridge_cache="$HOME/Library/Caches/WindowsMacBridge/HIDSDK/$bridge_revision"', f'bridge_cache="{cache}"')
-            script = re.sub(r'^bridge_checksum=[0-9a-f]+$', 'bridge_checksum='+checksum, script, flags=re.MULTILINE)
-            entry = root/'scripts/prepare-hid-backend.sh'; entry.write_text(script)
+            entry = self.make_checkout(root, cache, checksum)
             (root/'scripts/prepare-hid-sdk.py').write_text('import pathlib, sys\npathlib.Path(sys.argv[2]).mkdir()\n')
             curl = root/'curl'
             curl.write_text('''#!/bin/bash
@@ -65,6 +74,64 @@ cp "$WMB_TEST_CURL_DOWNLOAD" "${@: -1}"
             self.assertEqual(trace.read_text().splitlines(),['attempt 1','attempt 2'])
             self.assertEqual(archive.read_bytes(),download.read_bytes())
             self.assertTrue((root/'Tools/HIDBackend/SDK/include').is_dir())
+
+    def test_another_checkout_can_read_the_previous_sdk_until_publication(self):
+        with tempfile.TemporaryDirectory(prefix='wmb-sdk-publish-') as directory:
+            root = Path(directory)
+            cache = root/'cache'
+            contents = root/'fixture'
+            for name in ['include', 'dist', 'vendor/vendor/include']:
+                (contents/name).mkdir(parents=True)
+            (contents/'include/pinned.h').write_text('upstream')
+            (contents/'LICENSE.md').touch()
+            archive = root/'verified.tar.gz'
+            with tarfile.open(archive, 'w:gz') as tar:
+                tar.add(contents, arcname='sdk')
+            checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
+            first = self.make_checkout(root/'first', cache, checksum)
+            second = self.make_checkout(root/'second', cache, checksum)
+            adapter = """from pathlib import Path
+import sys
+output = Path(sys.argv[2])
+output.mkdir()
+(output/'ready.h').write_text('complete')
+"""
+            (first.parent/'prepare-hid-sdk.py').write_text(adapter)
+            env = dict(os.environ, WMB_HID_SDK_ARCHIVE=str(archive))
+            live = first.parent.parent/'Tools/HIDBackend'
+            (live/'SDK').symlink_to(cache/'source')
+            (live/'SDKOverride').symlink_to(cache/'bounded-include')
+            subprocess.run(['/bin/bash', str(first)], env=env, capture_output=True, check=True)
+            def check_live_headers():
+                self.assertEqual((live/'SDK/include/pinned.h').read_text(), 'upstream')
+                self.assertEqual((live/'SDKOverride/ready.h').read_text(), 'complete')
+            check_live_headers()
+            pinned = live/'SDK/include/pinned.h'
+            adapted = live/'SDKOverride/ready.h'
+            original_inodes = (pinned.stat().st_ino, adapted.stat().st_ino)
+            # Probe through the first checkout's links while the second is still preparing.
+            probe = f"from pathlib import Path\nlive = Path({str(live)!r})\n"
+            probe += "assert (live/'SDK/include/pinned.h').read_text() == 'upstream'\n"
+            probe += "assert (live/'SDKOverride/ready.h').read_text() == 'complete'\n"
+            (second.parent/'prepare-hid-sdk.py').write_text(probe + "raise SystemExit(17)\n")
+            failed = subprocess.run(['/bin/bash', str(second)], env=env, capture_output=True)
+            self.assertEqual(failed.returncode, 17, failed.stderr)
+            check_live_headers()
+            (second.parent/'prepare-hid-sdk.py').write_text(probe + adapter)
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                builds = [pool.submit(subprocess.run, ['/bin/bash', str(entry)], env=env, capture_output=True)
+                          for entry in (first, second, first, second)]
+                for build in builds:
+                    result = build.result()
+                    self.assertEqual(result.returncode, 0, result.stderr)
+            check_live_headers()
+            # Clang indexes #pragma once by file identity while it compiles.
+            self.assertEqual((pinned.stat().st_ino, adapted.stat().st_ino), original_inodes)
+            # The same path is repaired from the verified input if bytes differ.
+            adapted.write_text('tampered')
+            subprocess.run(['/bin/bash', str(first)], env=env, capture_output=True, check=True)
+            check_live_headers()
+            self.assertEqual(pinned.stat().st_ino, original_inodes[0])
 
     def test_optimized_python_still_rejects_header_shape_drift(self):
         with tempfile.TemporaryDirectory(prefix='wmb-header-') as d:

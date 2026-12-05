@@ -62,7 +62,7 @@ public final class SourceWorkGate: @unchecked Sendable {
     public var isCurrentWithoutWaiting: Bool { isCurrent }
     public func invalidate() { WMBWorkGateInvalidate(storage) }
 }
-public struct SourceWorkToken: Sendable {
+public struct SourceWorkToken: Equatable, Sendable {
     private let origin: SourceWorkGate
     private let frame: SourceWorkGate
     public let producerProcessID: Int32
@@ -71,7 +71,15 @@ public struct SourceWorkToken: Sendable {
         self.origin = origin; self.frame = frame
         self.producerProcessID = producerProcessID; self.producerSession = producerSession
     }
+    public init(producer: RemoteProducer, frame: SourceWorkGate? = nil) {
+        self.init(origin: producer.work, frame: frame ?? producer.work,
+                  producerProcessID: producer.processID, producerSession: producer.session)
+    }
     public var isCurrent: Bool { origin.isCurrent && frame.isCurrent }
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.origin === rhs.origin && lhs.frame === rhs.frame &&
+            lhs.producerProcessID == rhs.producerProcessID && lhs.producerSession == rhs.producerSession
+    }
 }
 public enum ProducerKind: Sendable { case remote, universalControl, bridge, virtual }
 public struct RemoteProducer: Equatable, Sendable {
@@ -105,6 +113,7 @@ public struct InputOriginEvidence: Sendable {
     public init(processID: Int32, stateID: Int64, ownEvent: Bool = false) {
         self.processID = processID; self.stateID = stateID; self.ownEvent = ownEvent
     }
+    public var isSystemHID: Bool { !ownEvent && processID == 0 && stateID == 1 }
 }
 public enum InputSourceClass: Equatable, Sendable {
     case physicalFallback, universalControl, bridgeOutput, virtualPassThrough, remote(Int), unknown
@@ -133,7 +142,7 @@ public struct InputRoutingSnapshot: Equatable, Sendable {
             }
         }
         // Aggregate source state alone is NOT proof of a remote or physical origin.
-        if evidence.processID == 0 && evidence.stateID == 1 {
+        if evidence.isSystemHID {
             return physicalBackend == .eventTap ? .physicalFallback : .virtualPassThrough
         }
         return .unknown
@@ -141,21 +150,32 @@ public struct InputRoutingSnapshot: Equatable, Sendable {
 }
 /// A callback can submit only bounded metadata. Resolving a PID is never callback work.
 public final class InputProducerInbox: @unchecked Sendable {
+    public struct Observation: Equatable, Sendable {
+        public let processID: Int32
+        public let isKeyboard: Bool
+        public init(processID: Int32, isKeyboard: Bool) {
+            self.processID = processID; self.isKeyboard = isKeyboard
+        }
+    }
     private let lock = NSLock()
-    private var slots = [Int32](repeating: 0, count: 16)
+    private var slots = [Observation?](repeating: nil, count: 16)
     public init() {}
-    @discardableResult public func observe(_ pid: Int32) -> Bool {
+    @discardableResult public func observe(_ pid: Int32, isKeyboard: Bool = true) -> Bool {
         guard pid > 0, lock.try() else { return false }; defer { lock.unlock() }
-        if slots.contains(pid) { return true }
-        guard let index = slots.firstIndex(of: 0) else { return false }
-        slots[index] = pid
+        if let index = slots.firstIndex(where: { $0?.processID == pid }) {
+            if isKeyboard { slots[index] = .init(processID: pid, isKeyboard: true) }
+            return true
+        }
+        guard let index = slots.firstIndex(of: nil) else { return false }
+        slots[index] = .init(processID: pid, isKeyboard: isKeyboard)
         return true
     }
-    public func take() -> [Int32] {
+    public func takeObservations() -> [Observation] {
         lock.lock(); defer { lock.unlock() }
-        let result = slots.filter { $0 > 0 }
-        for i in slots.indices { slots[i] = 0 }; return result
+        let result = slots.compactMap { $0 }
+        for i in slots.indices { slots[i] = nil }; return result
     }
+    public func take() -> [Int32] { takeObservations().map(\.processID) }
 }
 public struct SourceTranslationConfiguration: Equatable, Sendable {
     public var context = ApplicationContext()

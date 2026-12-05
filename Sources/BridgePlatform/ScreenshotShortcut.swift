@@ -77,6 +77,38 @@ public enum ScreenshotDecision: Equatable, Sendable {
     case passThrough, suppress, capture
 }
 
+/// Pairs native screenshot keys across local and Universal Control input streams.
+struct NativeScreenshotPresses {
+    private struct Press: Equatable {
+        let key: UInt16
+        let processID: Int32
+        let stateID: Int64
+        let source: SourceWorkToken?
+    }
+    private var slots = [Press?](repeating: nil, count: 4)
+    var isEmpty: Bool { slots.allSatisfy { $0 == nil } }
+
+    mutating func discardRevokedSources() {
+        for i in slots.indices where slots[i]?.source?.isCurrent == false { slots[i] = nil }
+    }
+
+    mutating func handle(key: UInt16, evidence: InputOriginEvidence, source: SourceWorkToken?,
+                         isDown: Bool, isRepeat: Bool, allowsCapture: Bool) -> ScreenshotDecision {
+        let press = Press(key: key, processID: evidence.processID, stateID: evidence.stateID, source: source)
+        let existing = slots.firstIndex(of: press)
+        if !isDown || isRepeat {
+            guard let existing, source?.isCurrent != false else { return .passThrough }
+            if !isDown { slots[existing] = nil }
+            return .suppress
+        }
+        // A new non-repeat down supersedes a release lost during a disconnect.
+        if let existing { slots[existing] = nil }
+        guard allowsCapture, source?.isCurrent != false, let slot = slots.firstIndex(of: nil) else { return .passThrough }
+        slots[slot] = press
+        return .capture
+    }
+}
+
 public enum ScreenshotCheckSchedule {
     public static let interval: TimeInterval = 30 * 24 * 60 * 60
     public static func delay(lastCheck: Date?, now: Date) -> TimeInterval {
