@@ -36,11 +36,12 @@ import IOKit.hid
     private var driverRegistered = false
     private(set) var preparedSetupThisLaunch = false
     func requestDriverActivation() {
+        guard settings.usesHID else { return }
         if driverVerification != .granted { prepareDriverActivation() }
         openDriverSettings()
     }
     private func prepareDriverActivation() {
-        guard settings.isAdvancedModeEnabled, !driverApprovalLaunched, !backgroundInstallationNeeded else { return }
+        guard settings.usesHID, !driverApprovalLaunched, !backgroundInstallationNeeded else { return }
         driverApprovalLaunched = true
         driverVerification = .awaitingVerification
         driverNeedsVerification = true
@@ -420,9 +421,9 @@ import IOKit.hid
         next.verify(current)
         if permissionChecklist != next { permissionChecklist = next }
         permissionsCheckedAt = Date()
-        if settings.isAdvancedModeEnabled && (userInitiated || driverNeedsVerification || (NSApp.isActive && settingsPage == .permissions)) {
+        if settings.usesHID && (userInitiated || driverNeedsVerification || (NSApp.isActive && settingsPage == .permissions)) {
             refreshDriverPermission()
-            if settings.usesHID && !backgroundInstallationNeeded { refreshBackgroundInputPermission() }
+            if !backgroundInstallationNeeded { refreshBackgroundInputPermission() }
         }
         if running && previous != current {
             publish()
@@ -433,7 +434,7 @@ import IOKit.hid
         }
     }
     private func refreshDriverPermission() {
-        guard settings.isAdvancedModeEnabled else { return }
+        guard settings.usesHID else { return }
         guard driverCheckTask == nil else { driverNeedsVerification = true; return }
         driverNeedsVerification = false
         driverVerification = .awaitingVerification
@@ -441,6 +442,7 @@ import IOKit.hid
             let result = await DriverPermissionCheck.read()
             guard !Task.isCancelled, let self else { return }
             self.driverCheckTask = nil
+            guard self.settings.usesHID else { return }
             if self.driverNeedsVerification { self.refreshDriverPermission() }
             else {
                 self.driverVerification = PermissionVerification(verifiedGrant: result?.granted)
@@ -449,7 +451,7 @@ import IOKit.hid
             }
         }
     }
-    func openDriverSettings() {
+    private func openDriverSettings() {
         driverVerification = .awaitingVerification
         driverNeedsVerification = true
         if #available(macOS 15, *), let url = URL(string: "x-apple.systempreferences:com.apple.ExtensionsPreferences?extensionPointIdentifier=com.apple.system_extension.driver_extension.extension-point"),
@@ -507,9 +509,14 @@ import IOKit.hid
         macBookKeyboardStatus = macBookKeyboard.status
     }
     func setMacBookFnControlSwap(_ value: Bool) {
-        store.update { $0.macBookFnControlSwap = value }; settings = store.settings
+        let wasUsingHID = settings.usesHID
+        store.setMacBookKeyboardMode(value); settings = store.settings
         configurationError = store.errorMessage
         guard store.errorMessage == nil else { return }
+        if value {
+            closeAdvancedMode()
+            if wasUsingHID { restartToken &+= 1 }
+        }
         publish()
     }
     func refreshMacBookKeyboard() {
@@ -669,18 +676,20 @@ import IOKit.hid
         store.update { $0.isAdvancedModeEnabled = value }
         settings = store.settings; configurationError = store.errorMessage
         guard store.errorMessage == nil else { return }
-        if !value {
-            driverActivation.stop(); driverCheckTask?.cancel(); driverCheckTask = nil
-            driverNeedsVerification = true; backgroundInputCheckPending = false
-            driverVerification = .unchecked; backgroundInputVerification = .unchecked
-            driverApprovalNotice = nil; backgroundInputNotice = nil
-            diagnosticsEnabled = false; debugUntil = nil
-            if settingsPage == .diagnostics { settingsPage = .general }
-        }
+        if !value { closeAdvancedMode() }
         restartToken &+= 1; publish(); refreshPermissions()
     }
+    private func closeAdvancedMode() {
+        driverActivation.stop(); driverCheckTask?.cancel(); driverCheckTask = nil
+        driverApprovalLaunched = false
+        driverNeedsVerification = true; backgroundInputCheckPending = false
+        driverVerification = .unchecked; backgroundInputVerification = .unchecked
+        driverApprovalNotice = nil; backgroundInputNotice = nil
+        diagnosticsEnabled = false; debugUntil = nil
+        if settingsPage == .diagnostics { settingsPage = .general }
+    }
     func installAdvancedBackend() {
-        guard settings.isAdvancedModeEnabled else { return }
+        guard settings.usesHID else { return }
         do { try BundledBackendInstaller.launch() }
         catch { driverApprovalNotice = error.localizedDescription }
     }

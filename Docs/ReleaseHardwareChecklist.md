@@ -72,3 +72,9 @@
 以 macOS 27.2.1（26B131）的 MacBook Pro 做原生對照。用 ⌘C 和 ⌥⌘V 在 Finder 兩個頁籤間移動暫存樣本，已確認原路徑消失，目的地的檔案識別碼與內容雜湊都與原檔相同。
 
 04:20 UTC 候選版在讀到已確認的檔案區域時，允許 Finder 原生複製當下的選取。程式等待新的剪貼簿修訂及檔案類型，再建立同一來源可用的移動標記。Swift Debug 與 Release 各 607 項通過。實體 Fn+X／Fn+V 的複驗結果待補。
+
+## 2026-12-06 1.0.4 build 71 本機驗收
+
+在 Apple M1 Pro MacBook Pro、macOS 27.2.1（26B131）上測試 1.0.4（build 71）。一般模式、MacBook 鍵盤模式與 Finder 加強均啟用，短期按鍵診斷關閉。輔助功能及輸入監控在 App 內顯示已取得。
+
+用內建實體 Fn+X 剪下暫存檔，點同一 Finder 視窗的目的頁籤，再用實體 Fn+V 貼上。來源路徑已無該檔案，目的檔的裝置識別、inode 與 SHA-256 都與原檔一致。Swift Debug 與 Release 各通過 609 項測試，其中包括 Finder 首次無法確認焦點時的重查，以及 MacBook 一般模式設定。此項紀錄適用於本機 Finder 路徑。 [正式版下載](https://github.com/steven87090799/WindowsMacBridge/releases/tag/v1.0.4)

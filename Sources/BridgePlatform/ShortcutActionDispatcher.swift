@@ -264,7 +264,14 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
     @MainActor private func pasteNormallyIfExpired(_ request: Request) {
         guard request.action == .finder(.paste), allowed(request, ignoreDeadline: true) else { return }
         if armedCut == nil || armedCut?.source == request.source { clipboardIntent.finish(request.cutTicket) }
-        _ = emit(9, .command, request: request, ignoreDeadline: true)
+        if emit(9, .command, request: request, ignoreDeadline: true) {
+            report("Finder 焦點確認逾時，已送出一般貼上。")
+        }
+    }
+
+    private func readFinderFocus(pid: Int32) async -> FinderFocus {
+        if let finderFocus { return await finderFocus(pid) }
+        return await Task.detached(priority: .userInitiated) { FinderFocusReader.read(pid: pid) }.value
     }
 
     @MainActor private func performFinder(_ action: FinderAction, request: Request) async {
@@ -290,9 +297,16 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
             clipboardIntent.finish(request.cutTicket)
             _ = emit(9, .command, request: request); return
         }
-        let focus: FinderFocus
-        if let finderFocus { focus = await finderFocus(pid) }
-        else { focus = await Task.detached(priority: .userInitiated) { FinderFocusReader.read(pid: pid) }.value }
+        var focus = await readFinderFocus(pid: pid)
+        if focus == .unknown, action == .cut || action == .paste,
+           allowed(request), clipboardIntent.isCurrent(request.cutTicket) {
+            // Finder can briefly leave its focus chain incomplete during tab navigation.
+            // Give AX one more read within the same authorized clipboard request.
+            try? await Task.sleep(for: .milliseconds(20))
+            if allowed(request), clipboardIntent.isCurrent(request.cutTicket) {
+                focus = await readFinderFocus(pid: pid)
+            }
+        }
         guard allowed(request), action != .cut || clipboardIntent.isCurrent(request.cutTicket) else {
             if action == .cut { clipboardIntent.finish(request.cutTicket) }
             pasteNormallyIfExpired(request)
@@ -350,7 +364,9 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
             clipboardIntent.finish(request.cutTicket); armedCut = nil
             guard pasteboard.changeCount == count else { report("剪貼簿已改變，取消本次貼上。"); return }
             if emit(9, move ? [.command, .option] : .command, request: request) {
-                report(move ? "已送出 Finder 移動請求；由 Finder 處理確認與結果。" : "已送出 Finder 貼上請求。")
+                if move { report("已送出 Finder 移動請求；由 Finder 處理確認與結果。") }
+                else if focus == .unknown { report("Finder 焦點尚未確認，已送出一般貼上。") }
+                else { report("已送出 Finder 貼上請求。") }
             }
         case .open:
             _ = emit(focus == .files ? 31 : 36, focus == .files ? .command : [], request: request)

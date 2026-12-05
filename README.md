@@ -6,7 +6,7 @@ WindowsMacBridge brings Windows-style shortcuts, Finder actions and screenshot c
 
 | 我要做什麼 | 從這裡開始 |
 | --- | --- |
-| 下載與安裝 | [目前正式發行版](https://github.com/steven87090799/WindowsMacBridge/releases/latest)、[1.0.4 預覽版](https://github.com/steven87090799/WindowsMacBridge/releases/tag/v1.0.4-preview.1)、[操作指南](Resources/UserGuide.md) |
+| 下載與安裝 | [最新版 DMG／ZIP](https://github.com/steven87090799/WindowsMacBridge/releases/latest)、[操作指南](Resources/UserGuide.md) |
 | 在 M 系列 Mac 從原始碼建置 | [Build 與封裝](Docs/Build.md) |
 | 自行做 Intel 版 | [Intel x86_64 移植步驟](Docs/IntelPorting.md) |
 | 了解程式、測試或提交修改 | [架構與原始碼索引](Docs/Architecture.md)、[貢獻指南](CONTRIBUTING.md)、[給程式助理的注意事項](AGENTS.md) |
@@ -15,8 +15,9 @@ WindowsMacBridge brings Windows-style shortcuts, Finder actions and screenshot c
 
 | 版本 | 可取得的內容 |
 | --- | --- |
-| **v1.0.4 預覽（build 70）** | [Apple Silicon ZIP／DMG 與發行說明](https://github.com/steven87090799/WindowsMacBridge/releases/tag/v1.0.4-preview.1)。包含 Finder 剪下貼上、遠端輸入、截圖、通知與 HID SDK 建置修正。[實機驗收清單](Docs/ReleaseHardwareChecklist.md) |
-| **v1.0.3（build 69）** | [最新正式版的 Apple M 系列 ZIP／DMG、更新說明與待驗收項目](https://github.com/steven87090799/WindowsMacBridge/releases/tag/v1.0.3)。包含 Ctrl 多選、Finder 文字導覽、瀏覽器快捷鍵和遠端通道修正。 |
+| **v1.0.4（build 71）** | [Apple Silicon DMG／ZIP 與發行說明](https://github.com/steven87090799/WindowsMacBridge/releases/tag/v1.0.4)。修正 Finder 換頁時的移檔，並更新 MacBook 一般模式與權限頁。[實機驗收紀錄](Docs/ReleaseHardwareChecklist.md#2026-12-06-104-build-71-本機驗收) |
+| **v1.0.4 預覽（build 70）** | [Apple Silicon ZIP／DMG 與發行說明](https://github.com/steven87090799/WindowsMacBridge/releases/tag/v1.0.4-preview.1)。包含 Finder 剪下貼上、遠端輸入、截圖、通知與 HID SDK 建置修正。 |
+| **v1.0.3（build 69）** | [Apple M 系列 ZIP／DMG 與更新說明](https://github.com/steven87090799/WindowsMacBridge/releases/tag/v1.0.3)。包含 Ctrl 多選、Finder 文字導覽、瀏覽器快捷鍵和遠端通道修正。 |
 | **v1.0.3 預覽（build 69）** | [原預覽發行](https://github.com/steven87090799/WindowsMacBridge/releases/tag/v1.0.3-preview.69)，與 v1.0.3 正式版使用相同的安裝檔。 |
 | **v1.0.2（build 66）** | [上一個正式版的 arm64 ZIP／DMG](https://github.com/steven87090799/WindowsMacBridge/releases/tag/v1.0.2)。含背景當機修正與有界自動復原。[發行說明](Docs/ReleaseNotes-1.0.2.md) |
 | **v1.0.3 上一版預覽（build 68）** | [預覽發行的 arm64 ZIP／DMG](https://github.com/steven87090799/WindowsMacBridge/releases/tag/v1.0.3-shortcuts.20261103)。新增 Ctrl 點選與拖曳、Finder／瀏覽器快捷鍵和遠端相容規則。 |
@@ -53,7 +54,7 @@ WindowsMacBridge brings Windows-style shortcuts, Finder actions and screenshot c
 | Finder | Ctrl+X 再 Ctrl+V 移動、F2 改名、Delete 移到垃圾桶。Shift+Delete 經 Finder 確認。本機檔案焦點無法確認時，剪下移動規則不猜測要移哪個項目。 |
 | 滑鼠（build 68 起） | Ctrl＋左鍵多選。Finder Ctrl＋拖曳複製、Ctrl＋Shift＋拖曳建立替身。 |
 | 截圖 | Shift+Option+S、PrintScreen 或啟用時的 ⌘⇧3／4。完成後直接複製 PNG，點縮圖開啟 App 內的圖片預覽。Option+PrintScreen 另存到桌面；⌘⇧5 可使用系統標記與分享。OCR 目前停用。 |
-| MacBook 鍵盤 | Fn／左 Ctrl 交換預設關閉。啟用只影響該台 MacBook 的內建鍵盤，外接鍵盤與另一台 Mac 各自維持原設定。 |
+| MacBook 鍵盤 | 勾選 MacBook 鍵盤模式後使用一般模式，開啟 Finder 檔案操作加強，並交換該台 MacBook 內建的 Fn／左 Ctrl。診斷預設關閉。 |
 | 輸入法 | 唯音／ABC 切換和守護都是選用功能，各自預設關閉。 |
 | 設定與診斷 | Windows 模式總開關控制快捷鍵、Fn／Ctrl、Finder 和截圖。規則預覽使用合成輸入。遠端校準需確認來源及結果後才套用。 |
 

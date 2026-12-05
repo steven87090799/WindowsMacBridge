@@ -128,6 +128,18 @@ public struct BridgeSettings: Codable, Equatable, Sendable {
             settings = next; errorMessage = nil
         } catch { errorMessage = "設定儲存失敗。" }
     }
+
+    public func setMacBookKeyboardMode(_ enabled: Bool) {
+        update { settings in
+            settings.macBookFnControlSwap = enabled
+            if enabled {
+                settings.inputBackend = .eventTap
+                settings.isAdvancedModeEnabled = false
+                settings.finderEnabled = true
+            }
+        }
+    }
+
     /// Preserve app-specific choices; reapply only the shortcut preset and Codex chat rule.
     public func applyRecommendedPreset() {
         update {

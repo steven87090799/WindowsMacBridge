@@ -21,6 +21,12 @@ private actor DeferredClipboardFinderFocus {
     func finish(_ focus: FinderFocus) { continuation?.resume(returning: focus); continuation = nil }
 }
 
+private actor ClipboardFinderFocusSequence {
+    private var values: [FinderFocus]
+    init(_ values: [FinderFocus]) { self.values = values }
+    func read() -> FinderFocus { values.isEmpty ? .unknown : values.removeFirst() }
+}
+
 private final class ClipboardDeadlineClock: @unchecked Sendable {
     private let lock = NSLock()
     private var value: Double = 0
@@ -150,6 +156,29 @@ private final class ClipboardDeadlineClock: @unchecked Sendable {
         try await wait(dispatcher)
         #expect(output.map(\.0) == [8, 9, 9])
         #expect(output.map(\.1) == [.command, [.command, .option], .command])
+    }
+
+    @Test(arguments: [FinderFocus.folder, .text, .unknown])
+    func pasteRetriesTransientFinderFocusWithoutGuessingTheDestination(destination: FinderFocus) async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let focus = ClipboardFinderFocusSequence([.files, .unknown, destination])
+        var output: [Modifiers] = []
+        let dispatcher = ShortcutActionDispatcher(marker: 1, authorization: { _ in true }, clock: { 0 },
+            keyEmitter: { key, flags, _ in
+                output.append(flags)
+                if key == 8 { board.declareTypes([.fileURL], owner: nil) }
+                return true
+            }, finderPasteboard: { board }, finderFocus: { _ in await focus.read() })
+        dispatcher.update(context: context, enabled: true, finderEnabled: true)
+        #expect(dispatcher.submit(.finder(.cut), context: context))
+        try await wait(dispatcher)
+        #expect(dispatcher.hasPendingFinderCut)
+        #expect(dispatcher.submit(.finder(.paste), context: context))
+        try await wait(dispatcher)
+        let paste: Modifiers = destination == .folder ? [.command, .option] : .command
+        #expect(output == [.command, paste])
+        #expect(!dispatcher.hasPendingFinderCut)
     }
 
     @Test(arguments: [false, true])
