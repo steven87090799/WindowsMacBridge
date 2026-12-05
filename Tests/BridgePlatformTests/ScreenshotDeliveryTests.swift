@@ -28,12 +28,12 @@ private final class ThumbnailBarrier: @unchecked Sendable {
 }
 
 @MainActor struct ScreenshotDeliveryTests {
-    private func configure(_ manager: ScreenshotManager) -> (RuntimePolicyCoordinator, RuntimePolicyInput) {
+    private func configure(_ manager: ScreenshotManager, hardwareFlags: CGEventFlags = []) -> (RuntimePolicyCoordinator, RuntimePolicyInput) {
         var input = RuntimePolicyInput(); input.backend = .deviceHID
         input.shortcutEnabled = true; input.screenshotEnabled = true
         input.foreground = .init(processID: .max, bundleID: "fixture", mode: .macOS)
         var policy = RuntimePolicyCoordinator()
-        manager.applyRuntimePolicy(policy.transition(input), windowsKey: .option, printScreen: .snipping)
+        manager.applyRuntimePolicy(policy.transition(input), windowsKey: .option, printScreen: .snipping, hardwareFlags: hardwareFlags)
         return (policy, input)
     }
     private func png() throws -> Data {
@@ -140,6 +140,78 @@ private final class ThumbnailBarrier: @unchecked Sendable {
         try png().write(to: url); driver.completion?(0, nil)
         for _ in 0..<500 where !shown { try await Task.sleep(for: .milliseconds(2)) }
         #expect(shown && FileManager.default.fileExists(atPath: url.path))
+    }
+
+    @Test(arguments: [false, true])
+    func queuedNativeScreenshotKeepsItsOriginalSource(revoked: Bool) async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let before = board.changeCount
+        let driver = DeliveryDriver()
+        let manager = ScreenshotManager(driver: driver, clipboard: board, authorization: { true })
+        defer { manager.stop() }
+        _ = configure(manager)
+        manager.requestCapture(.region)
+        let complete = try #require(driver.completion)
+        let origin = SourceWorkGate()
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("queued-\(UUID().uuidString).png")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try png().write(to: url)
+        manager.acceptNativeScreenshot(url, source: .init(origin: origin, frame: .init()))
+        if revoked { origin.invalidate() }
+        complete(1, .userCancelled)
+        for _ in 0..<500 where manager.status.isBusy { try await Task.sleep(for: .milliseconds(2)) }
+        #expect(!manager.status.isBusy)
+        #expect((board.changeCount == before) == revoked)
+        #expect(FileManager.default.fileExists(atPath: url.path))
+    }
+
+    @Test func syntheticNeutralCannotReleaseAHeldLocalScreenshotModifier() throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let manager = ScreenshotManager(driver: DeliveryDriver(), clipboard: board, authorization: { true })
+        defer { manager.stop() }
+        _ = configure(manager, hardwareFlags: .maskControl)
+        let neutral = try #require(CGEvent(keyboardEventSource: nil, virtualKey: 59, keyDown: false))
+        neutral.flags = []
+        let key = try #require(CGEvent(keyboardEventSource: nil, virtualKey: 21, keyDown: true))
+        key.setIntegerValueField(.eventSourceUnixProcessID, value: 0)
+        key.setIntegerValueField(.eventSourceStateID, value: 1)
+        key.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(Int32.max))
+        key.flags = [.maskShift, .maskCommand]
+        _ = manager.handleNativeShortcut(.flagsChanged, event: neutral, secureInput: false)
+        #expect(manager.handleNativeShortcut(.keyDown, event: key, secureInput: false) != nil)
+        neutral.setIntegerValueField(.eventSourceUnixProcessID, value: 0)
+        neutral.setIntegerValueField(.eventSourceStateID, value: 1)
+        _ = manager.handleNativeShortcut(.flagsChanged, event: neutral, secureInput: false)
+        #expect(manager.handleNativeShortcut(.keyDown, event: key, secureInput: false) == nil)
+    }
+
+    @Test func revokingUniversalControlBeforeNativeCaptureStartsCancelsTheRequest() async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let driver = DeliveryDriver()
+        let manager = ScreenshotManager(driver: driver, clipboard: board, authorization: { true })
+        defer { manager.stop() }
+        _ = configure(manager)
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let session = try #require(RemoteProcessResolver.birth(pid))
+        let producer = RemoteProducer(processID: pid, identity: "uc-fixture", session: session, revision: 1,
+                                      transport: .generic, confidence: .known, kind: .universalControl)
+        manager.applyInputRouting(.init(producers: [producer]))
+        let event = try #require(CGEvent(keyboardEventSource: nil, virtualKey: 21, keyDown: true))
+        event.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(Int32.max))
+        event.flags = [.maskShift, .maskCommand]
+        #expect(manager.handleNativeShortcut(.keyDown, event: event, secureInput: false) == nil)
+        producer.work.invalidate()
+        manager.applyInputRouting(.init())
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        #expect(driver.completion == nil)
+        manager.requestCapture(.region)
+        #expect(driver.completion != nil)
+        driver.completion?(1, .userCancelled)
     }
 
     @Test func nativeUserSaveInTemporaryFolderIsNeverOwned() async throws {

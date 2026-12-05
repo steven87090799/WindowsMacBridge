@@ -21,6 +21,12 @@ private actor DeferredClipboardFinderFocus {
     func finish(_ focus: FinderFocus) { continuation?.resume(returning: focus); continuation = nil }
 }
 
+private actor ClipboardFinderFocusSequence {
+    private var values: [FinderFocus]
+    init(_ values: [FinderFocus]) { self.values = values }
+    func read() -> FinderFocus { values.isEmpty ? .unknown : values.removeFirst() }
+}
+
 private final class ClipboardDeadlineClock: @unchecked Sendable {
     private let lock = NSLock()
     private var value: Double = 0
@@ -73,6 +79,35 @@ private final class ClipboardDeadlineClock: @unchecked Sendable {
         try await wait(dispatcher)
     }
 
+    @Test(arguments: [false, true])
+    func focusLookupThatOutlastsPasteDeadlineCopiesOnlyIfStillAllowed(cancelled: Bool) async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let focus = DeferredClipboardFinderFocus(), clock = ClipboardDeadlineClock()
+        var output: [Modifiers] = []
+        let dispatcher = ShortcutActionDispatcher(marker: 1, authorization: { _ in true }, clock: { clock.read() },
+            keyEmitter: { key, flags, _ in
+                output.append(flags)
+                if key == 8 { board.declareTypes([.fileURL], owner: nil) }
+                return true
+            }, finderPasteboard: { board }, finderFocus: { _ in await focus.read() })
+        dispatcher.update(context: context, enabled: true, finderEnabled: true)
+        #expect(dispatcher.submit(.finder(.cut), context: context))
+        for _ in 0..<500 { if await focus.ready { break }; try await Task.sleep(for: .milliseconds(2)) }
+        await focus.finish(.files)
+        try await wait(dispatcher)
+        #expect(dispatcher.hasPendingFinderCut)
+        #expect(dispatcher.submit(.finder(.paste), context: context))
+        for _ in 0..<500 { if await focus.ready { break }; try await Task.sleep(for: .milliseconds(2)) }
+        #expect(await focus.ready)
+        clock.expire()
+        if cancelled { dispatcher.cancelPending(disable: true) }
+        await focus.finish(.folder)
+        try await wait(dispatcher)
+        #expect(output == (cancelled ? [.command] : [.command, .command]))
+        #expect(!dispatcher.hasPendingFinderCut)
+    }
+
     @Test func synchronousCopyRevokesACutStillWaitingForFinderFocus() async throws {
         let focus = DeferredClipboardFinderFocus()
         var output: [Modifiers] = []
@@ -96,7 +131,8 @@ private final class ClipboardDeadlineClock: @unchecked Sendable {
         #expect(output == [.command])
     }
 
-    @Test func acknowledgedFileCutMovesOnceAndLaterPasteCopiesNormally() async throws {
+    @Test(arguments: [FinderFocus.files, .folder])
+    func acknowledgedFileCutMovesOnceAndLaterPasteCopiesNormally(focus: FinderFocus) async throws {
         var output: [(UInt16, Modifiers)] = []
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
@@ -108,7 +144,7 @@ private final class ClipboardDeadlineClock: @unchecked Sendable {
                     board.setString("file:///wmb-private-test-fixture", forType: .fileURL)
                 }
                 return true
-            }, finderPasteboard: { board }, finderFocus: { _ in .files })
+            }, finderPasteboard: { board }, finderFocus: { _ in focus })
         dispatcher.update(context: context, enabled: true, finderEnabled: true)
         #expect(dispatcher.submit(.finder(.cut), context: context))
         try await wait(dispatcher)
@@ -120,6 +156,55 @@ private final class ClipboardDeadlineClock: @unchecked Sendable {
         try await wait(dispatcher)
         #expect(output.map(\.0) == [8, 9, 9])
         #expect(output.map(\.1) == [.command, [.command, .option], .command])
+    }
+
+    @Test(arguments: [FinderFocus.folder, .text, .unknown])
+    func pasteRetriesTransientFinderFocusWithoutGuessingTheDestination(destination: FinderFocus) async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let focus = ClipboardFinderFocusSequence([.files, .unknown, destination])
+        var output: [Modifiers] = []
+        let dispatcher = ShortcutActionDispatcher(marker: 1, authorization: { _ in true }, clock: { 0 },
+            keyEmitter: { key, flags, _ in
+                output.append(flags)
+                if key == 8 { board.declareTypes([.fileURL], owner: nil) }
+                return true
+            }, finderPasteboard: { board }, finderFocus: { _ in await focus.read() })
+        dispatcher.update(context: context, enabled: true, finderEnabled: true)
+        #expect(dispatcher.submit(.finder(.cut), context: context))
+        try await wait(dispatcher)
+        #expect(dispatcher.hasPendingFinderCut)
+        #expect(dispatcher.submit(.finder(.paste), context: context))
+        try await wait(dispatcher)
+        let paste: Modifiers = destination == .folder ? [.command, .option] : .command
+        #expect(output == [.command, paste])
+        #expect(!dispatcher.hasPendingFinderCut)
+    }
+
+    @Test(arguments: [false, true])
+    func anAlreadySentCutCanFinishAcknowledgingCopyAfterItsDispatchDeadline(cancelled: Bool) async throws {
+        let board = NSPasteboard.withUniqueName(), clock = ClipboardDeadlineClock()
+        defer { board.releaseGlobally() }
+        var output: [Modifiers] = []
+        let dispatcher = ShortcutActionDispatcher(marker: 1, authorization: { _ in true }, clock: { clock.read() },
+            keyEmitter: { key, flags, _ in
+                output.append(flags)
+                if key == 8 {
+                    board.declareTypes([.fileURL], owner: nil)
+                    clock.expire()
+                }
+                return true
+            }, finderPasteboard: { board }, finderFocus: { _ in .files })
+        dispatcher.update(context: context, enabled: true, finderEnabled: true)
+        #expect(dispatcher.submit(.finder(.cut), context: context))
+        for _ in 0..<500 where output.isEmpty { try await Task.sleep(for: .milliseconds(2)) }
+        #expect(output == [.command])
+        if cancelled { dispatcher.cancelPending() }
+        try await wait(dispatcher)
+        #expect(dispatcher.hasPendingFinderCut == !cancelled)
+        #expect(dispatcher.submit(.finder(.paste), context: context))
+        try await wait(dispatcher)
+        #expect(output == [.command, cancelled ? .command : [.command, .option]])
     }
 
     @Test(arguments: [false, true])
@@ -136,5 +221,43 @@ private final class ClipboardDeadlineClock: @unchecked Sendable {
         try await wait(dispatcher)
         #expect(emitted == !cancelled)
         #expect(!dispatcher.hasPendingFinderCut)
+    }
+
+    @Test func onlyTheStillValidCutSourceCanMoveFiles() async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let origin = SourceWorkGate()
+        let remote = SourceWorkToken(origin: origin, frame: .init())
+        let otherStream = SourceWorkToken(origin: origin, frame: .init())
+        var output: [Modifiers] = []
+        let dispatcher = ShortcutActionDispatcher(marker: 1, authorization: { _ in true }, clock: { 0 },
+            keyEmitter: { key, flags, _ in
+                output.append(flags)
+                if key == 8 { board.declareTypes([.fileURL], owner: nil) }
+                return true
+            }, finderPasteboard: { board }, finderFocus: { _ in .files })
+        dispatcher.update(context: context, enabled: true, finderEnabled: true)
+        func pasteAfterCut(from cutter: SourceWorkToken?, by paster: SourceWorkToken?,
+                           after change: () -> Void = {}) async throws {
+            #expect(dispatcher.submit(.finder(.cut), context: context, source: cutter))
+            try await wait(dispatcher)
+            #expect(dispatcher.hasPendingFinderCut)
+            change()
+            #expect(dispatcher.submit(.finder(.paste), context: context, source: paster))
+            try await wait(dispatcher)
+        }
+        try await pasteAfterCut(from: remote, by: remote)
+        #expect(output.last == [.option, .command])
+        try await pasteAfterCut(from: remote, by: otherStream)
+        #expect(output.last == .command)
+        #expect(dispatcher.submit(.finder(.paste), context: context, source: remote))
+        try await wait(dispatcher)
+        #expect(output.last == [.option, .command])
+        try await pasteAfterCut(from: nil, by: remote)
+        #expect(output.last == .command)
+        try await pasteAfterCut(from: nil, by: nil) { dispatcher.cancelLocalPending() }
+        #expect(output.last == .command)
+        try await pasteAfterCut(from: remote, by: nil) { origin.invalidate() }
+        #expect(output.last == .command)
     }
 }

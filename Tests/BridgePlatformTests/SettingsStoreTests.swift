@@ -225,6 +225,29 @@ import BridgePlatform
         #expect(!SettingsStore(defaults: defaults, portableHost: true).settings.macBookFnControlSwap)
     }
 
+    @Test(arguments: [true, false])
+    func selectingMacBookModeUsesTheNativeBackendAndKeepsScreenshotChoices(screenshotEnabled: Bool) {
+        let (name, defaults) = isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: name) }
+        let store = SettingsStore(defaults: defaults)
+        store.update {
+            $0.isAdvancedModeEnabled = true
+            $0.inputBackend = .deviceHID
+            $0.finderEnabled = false
+            $0.screenshotAutoCopy = screenshotEnabled
+            $0.overrides["custom.remote"] = .remoteWindows
+        }
+        store.setMacBookKeyboardMode(true)
+        #expect(store.settings.macBookFnControlSwap && store.settings.finderEnabled)
+        #expect(store.settings.inputBackend == .eventTap && !store.settings.isAdvancedModeEnabled)
+        #expect(store.settings.effectiveKeyboardScope == .allKeyboards && !store.settings.usesHID)
+        #expect(store.settings.screenshotAutoCopy == screenshotEnabled)
+        #expect(store.settings.overrides["custom.remote"] == .remoteWindows)
+        #expect(SettingsStore(defaults: defaults).settings == store.settings)
+        store.setMacBookKeyboardMode(false)
+        #expect(!store.settings.macBookFnControlSwap && store.settings.finderEnabled && !store.settings.usesHID)
+    }
+
     @Test func removingBundledCodexRuleRestoresTerminalProtection() throws {
         var settings = BridgeSettings()
         settings.overrides.removeValue(forKey: "com.openai.codex")

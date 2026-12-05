@@ -65,7 +65,7 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
     private let finderFocus: (@Sendable (Int32) async -> FinderFocus)?
     private let textFocus: (@Sendable (Int32) async -> Bool)?
     @MainActor private var cut = FinderCutState()
-    @MainActor private var armedCutTicket: UInt64 = 0
+    @MainActor private var armedCut: Request?
     private let clipboardIntent = FinderClipboardIntent()
     public var hasPendingFinderCut: Bool { clipboardIntent.pending != 0 }
     public func observeNativeCopy() { clipboardIntent.observeCopy() }
@@ -75,6 +75,7 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
         self?.updateFocusedWindow(target)
     }
     @MainActor public var onScreenshot: (@MainActor @Sendable (ScreenshotKind, SourceWorkToken?) -> Void)?
+    @MainActor var onStatusChange: (() -> Void)?
 
     public init(marker: Int64, authorization: (@MainActor @Sendable (ApplicationContext) -> Bool)? = nil,
                 clock: @escaping @Sendable () -> Double = { ProcessInfo.processInfo.systemUptime },
@@ -199,8 +200,12 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
         lock.unlock()
         return current && (request.source?.validForAsyncWork ?? true) && (request.windowTarget?.work.isCurrent ?? true)
     }
-    private func report(_ value: String) {
-        lock.lock(); message = value; lock.unlock()
+    @MainActor private func report(_ value: String) {
+        lock.lock()
+        let changed = message != value
+        message = value
+        lock.unlock()
+        if changed { onStatusChange?() }
     }
     @MainActor private func allowed(_ request: Request, ignoreDeadline: Bool = false) -> Bool {
         guard isCurrent(request, ignoreDeadline: ignoreDeadline) else { return false }
@@ -213,10 +218,7 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
         while let request = pop(clipboard: clipboard) {
             guard allowed(request) else {
                 if request.action == .finder(.cut) { clipboardIntent.finish(request.cutTicket) }
-                if request.action == .finder(.paste), allowed(request, ignoreDeadline: true) {
-                    clipboardIntent.finish(request.cutTicket)
-                    _ = emit(9, .command, request: request, ignoreDeadline: true)
-                }
+                pasteNormallyIfExpired(request)
                 continue
             }
             switch request.action {
@@ -259,70 +261,112 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
         _ = terminalKeyEmitter?(8, .command, request.context) ?? emit(8, .command, request: request)
     }
 
+    @MainActor private func pasteNormallyIfExpired(_ request: Request) {
+        guard request.action == .finder(.paste), allowed(request, ignoreDeadline: true) else { return }
+        if armedCut == nil || armedCut?.source == request.source { clipboardIntent.finish(request.cutTicket) }
+        if emit(9, .command, request: request, ignoreDeadline: true) {
+            report("Finder 焦點確認逾時，已送出一般貼上。")
+        }
+    }
+
+    private func readFinderFocus(pid: Int32) async -> FinderFocus {
+        if let finderFocus { return await finderFocus(pid) }
+        return await Task.detached(priority: .userInitiated) { FinderFocusReader.read(pid: pid) }.value
+    }
+
     @MainActor private func performFinder(_ action: FinderAction, request: Request) async {
         guard request.context.bundleID == "com.apple.finder" else { return }
         let pid = request.context.processID
         let pasteboard = finderPasteboard()
         let now = ProcessInfo.processInfo.systemUptime
         cut.synchronize(epoch: request.generation)
-        if !clipboardIntent.isCurrent(armedCutTicket) { cut.cancel() }
+        if let armedCut, !clipboardIntent.isCurrent(armedCut.cutTicket) || !isCurrent(armedCut, ignoreDeadline: true) {
+            cut.cancel()
+            self.armedCut = nil
+        }
         if action == .copy {
-            cut.cancel(); armedCutTicket = 0
+            cut.cancel(); armedCut = nil
             _ = emit(8, .command, request: request); return
         }
-        if action == .paste && (request.cutTicket != armedCutTicket ||
+        if action == .paste, let armedCut, armedCut.source != request.source {
+            // Another keyboard stream may paste, but cannot consume this file move.
+            _ = emit(9, .command, request: request); return
+        }
+        if action == .paste && (request.cutTicket != armedCut?.cutTicket ||
             !cut.validate(changeCount: pasteboard.changeCount, finderPID: pid, now: now)) {
             clipboardIntent.finish(request.cutTicket)
             _ = emit(9, .command, request: request); return
         }
-        let focus: FinderFocus
-        if let finderFocus { focus = await finderFocus(pid) }
-        else { focus = await Task.detached(priority: .userInitiated) { FinderFocusReader.read(pid: pid) }.value }
+        var focus = await readFinderFocus(pid: pid)
+        if focus == .unknown, action == .cut || action == .paste,
+           allowed(request), clipboardIntent.isCurrent(request.cutTicket) {
+            // Finder can briefly leave its focus chain incomplete during tab navigation.
+            // Give AX one more read within the same authorized clipboard request.
+            try? await Task.sleep(for: .milliseconds(20))
+            if allowed(request), clipboardIntent.isCurrent(request.cutTicket) {
+                focus = await readFinderFocus(pid: pid)
+            }
+        }
         guard allowed(request), action != .cut || clipboardIntent.isCurrent(request.cutTicket) else {
             if action == .cut { clipboardIntent.finish(request.cutTicket) }
+            pasteNormallyIfExpired(request)
             return
         }
         cut.observe(action)
         switch action {
         case .copy, .cut:
             cut.cancel()
-            armedCutTicket = 0
-            defer { if armedCutTicket != request.cutTicket { clipboardIntent.finish(request.cutTicket) } }
+            armedCut = nil
+            defer { if armedCut?.cutTicket != request.cutTicket { clipboardIntent.finish(request.cutTicket) } }
             let before = pasteboard.changeCount
-            // Text cut stays text cut; unknown focus never arms a file move.
-            let key: UInt16 = action == .cut && focus != .files ? 7 : 8
+            // A confirmed Finder file view can copy its selection even when AX
+            // does not expose the selected item. Its clipboard acknowledgement
+            // is required before it can authorize any move.
+            let copiesFiles = action == .cut && FinderActionPolicy.inFileView(focus)
+            let key: UInt16 = action == .cut && !copiesFiles ? 7 : 8
             guard emit(key, .command, request: request) else { return }
-            guard action == .cut && focus == .files && clipboardIntent.isCurrent(request.cutTicket) else {
-                clipboardIntent.finish(request.cutTicket); return
+            guard copiesFiles else {
+                if focus != .text { report("Finder 未確認檔案區域，已送出原生剪下。") }
+                return
             }
-            // Copy acknowledgement is bounded and metadata-only. Do not guess on multiple changes.
+            // Copy was already sent inside the request lifetime. Give its
+            // metadata a separate bounded wait, while still checking the same
+            // source, foreground, authorization and cancellation on every read.
             for _ in 0..<20 {
                 try? await Task.sleep(for: .milliseconds(20))
-                guard allowed(request), clipboardIntent.isCurrent(request.cutTicket) else { cut.cancel(); return }
-                let changed = pasteboard.changeCount
-                if changed != before {
-                    guard changed == before + 1, pasteboard.types?.contains(.fileURL) == true else {
-                        report("Finder 剪下未建立：剪貼簿來源無法確認。"); return
-                    }
-                    cut.arm(changeCount: changed, finderPID: pid, now: ProcessInfo.processInfo.systemUptime)
-                    armedCutTicket = request.cutTicket
-                    report("Finder 檔案已複製，等待移動貼上（5 分鐘內有效）。")
+                guard allowed(request, ignoreDeadline: true), clipboardIntent.isCurrent(request.cutTicket) else {
+                    report("Finder 剪下已取消。")
                     return
                 }
+                let changed = pasteboard.changeCount
+                if changed == before { continue }
+                guard changed == before + 1 else {
+                    report("Finder 剪下未建立：剪貼簿來源無法確認。")
+                    return
+                }
+                // Finder may publish the file type after its new revision is
+                // first visible. Never accept it across a second revision.
+                guard pasteboard.types?.contains(.fileURL) == true, pasteboard.changeCount == changed else { continue }
+                cut.arm(changeCount: changed, finderPID: pid, now: ProcessInfo.processInfo.systemUptime)
+                armedCut = request
+                report("Finder 檔案已複製，等待移動貼上（5 分鐘內有效）。")
+                return
             }
-            report("Finder 複製逾時；沒有保留剪下標記。")
+            report("Finder 未確認有可移動的檔案，已清除剪下標記。")
         case .paste:
             let count = pasteboard.changeCount
             // A destination folder may have no selection. The armed file clipboard and
             // Finder PID are the move authority; text editing always gets ordinary paste.
             let move = FinderActionPolicy.allowsMove(focus: focus) && pasteboard.types?.contains(.fileURL) == true &&
-                clipboardIntent.isCurrent(request.cutTicket) &&
-                cut.consume(changeCount: count, finderPID: pid, now: now)
+                clipboardIntent.isCurrent(request.cutTicket) && armedCut.map { isCurrent($0, ignoreDeadline: true) } == true &&
+                cut.consume(changeCount: count, finderPID: pid, now: ProcessInfo.processInfo.systemUptime)
             cut.cancel()
-            clipboardIntent.finish(request.cutTicket); armedCutTicket = 0
+            clipboardIntent.finish(request.cutTicket); armedCut = nil
             guard pasteboard.changeCount == count else { report("剪貼簿已改變，取消本次貼上。"); return }
             if emit(9, move ? [.command, .option] : .command, request: request) {
-                report(move ? "已送出 Finder 移動請求；由 Finder 處理確認與結果。" : "已送出 Finder 貼上請求。")
+                if move { report("已送出 Finder 移動請求；由 Finder 處理確認與結果。") }
+                else if focus == .unknown { report("Finder 焦點尚未確認，已送出一般貼上。") }
+                else { report("已送出 Finder 貼上請求。") }
             }
         case .open:
             _ = emit(focus == .files ? 31 : 36, focus == .files ? .command : [], request: request)
@@ -391,8 +435,12 @@ struct FinderAXNode: Sendable, Equatable {
     var subrole: String = ""
     var identifier: String = ""
     var description: String = ""
-    /// A selected child of this element exposes a file URL (read for containers only).
+    /// Selection metadata from a file content container.
     var selectedFileURL = false
+    var selectedItemRole = ""
+
+    var isIconView: Bool { role == "AXCollection" && identifier == "IconView" }
+    var hasFileSelection: Bool { selectedFileURL || (isIconView && selectedItemRole == kAXImageRole) }
 }
 
 enum FinderFocusReader {
@@ -418,11 +466,11 @@ enum FinderFocusReader {
         let container = chain[index]
         guard container.role == kAXBrowserRole ||
               chain[(index + 1)...].contains(where: { $0.role == kAXScrollAreaRole || $0.role == kAXBrowserRole }) else { return .unknown }
-        return chain[...index].contains(where: \.selectedFileURL) ? .files : .folder
+        return chain[...index].contains(where: \.hasFileSelection) ? .files : .folder
     }
 
     /// Runs on a worker. Reads roles/identifiers/descriptions of the focus chain and
-    /// one selected child's URL, never selected text or document values.
+    /// one selected child's file metadata, never selected text or document values.
     static func read(pid: Int32) -> FinderFocus {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.03)
@@ -454,7 +502,12 @@ enum FinderFocusReader {
                     AXUIElementSetMessagingTimeout(selected, 0.01)
                     var url: CFTypeRef?
                     if AXUIElementCopyAttributeValue(selected, kAXURLAttribute as CFString, &url) == .success,
-                       let value = url as? URL, value.isFileURL { node.selectedFileURL = true }
+                       let value = url as? URL, value.isFileURL {
+                        node.selectedFileURL = true
+                    } else if node.isIconView {
+                        // Finder icon view can expose a selected file image without AXURL.
+                        node.selectedItemRole = string(selected, kAXRoleAttribute)
+                    }
                 }
             }
             chain.append(node)

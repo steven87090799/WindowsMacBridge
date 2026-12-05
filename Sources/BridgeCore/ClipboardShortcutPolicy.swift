@@ -8,7 +8,7 @@ public enum ClipboardShortcutPolicy {
             return RuleEngine.terminalClipboard.match(keyCode: key, modifiers: modifiers)
         }
         guard let ordinary = RuleEngine.clipboard.match(keyCode: key, modifiers: modifiers) else { return nil }
-        if context.bundleID == "com.apple.finder", finderEnabled {
+        if context.bundleID == "com.apple.finder", finderEnabled, context.mode.allowsTranslation, !context.clipboardOnly {
             let canonical = ordinary.output.keyCode
             if canonical == 9, !finderMovePending { return ordinary }
             guard let finder = RuleEngine.finder.match(keyCode: canonical, modifiers: .control) else { return ordinary }

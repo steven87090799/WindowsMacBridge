@@ -86,6 +86,26 @@ struct RemoteSemanticRegressionTests {
             _ = r.process(.init(.up, keyCode: key, modifiers: .control), evidence: source)
         }
     }
+    @Test func vncKeepsReportedCommandWhenItsRecordedModifierEdgesDisagree() {
+        var config = SourceTranslationConfiguration()
+        config.context = .init(processID: 9, bundleID: "com.apple.finder", mode: .macOS)
+        config.enabled = true
+        config.layoutSupported = true
+        config.finderEnabled = true
+        let source = RemoteProducer(processID: 42, identity: "apple-vnc", session: 1, revision: 1,
+                                    transport: .vnc, confidence: .known)
+        var router = RemoteSourceRouter()
+        router.update(.init(producers: [source]), configuration: config)
+        edge(&router, side: .leftControl, key: 59, flags: .control, down: true)
+        // A Command+D posted without a preceding Command edge must not become Finder Ctrl+D.
+        for phase: KeyPhase in [.down, .up] {
+            #expect(router.process(.init(phase, keyCode: 2, modifiers: .command), evidence: evidence).decision == .passThrough)
+        }
+        edge(&router, side: .leftControl, key: 59, flags: [], down: false)
+        edge(&router, side: .leftControl, key: 59, flags: .control, down: true)
+        #expect(router.process(.init(.down, keyCode: 2, modifiers: .control), evidence: evidence).decision ==
+                .action(.finder(.trash), ruleID: "finder.deleteCtrlD"))
+    }
     @Test func duplicateIndependentRightAltEdgesPreserveTheAppSwitchReleaseSide() {
         var r = router(semantics: .windows)
         for _ in 0..<2 {

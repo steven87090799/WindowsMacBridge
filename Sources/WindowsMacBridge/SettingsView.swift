@@ -20,7 +20,7 @@ struct SettingsView: View {
 
     var body: some View {
         GlassSettingsChrome(selection: Binding(get: { controller.settingsPage }, set: { controller.settingsPage = $0 }),
-            advanced: controller.settings.isAdvancedModeEnabled,
+            advanced: controller.settings.isAdvancedModeEnabled || controller.settingsPage == .diagnostics,
             isOperating: controller.isOperating, status: controller.summary,
             version: AppBuildInfo.current.versionLabel, onHelp: controller.openUserGuide) {
             Group {
@@ -76,11 +76,11 @@ struct SettingsView: View {
                                   verification: controller.inputMonitoringVerification,
                                   required: controller.settings.enabled || controller.settings.screenshotAutoCopy,
                                   location: "隱私權與安全性 → 輸入監控 → WindowsMacBridge",
-                                  detail: "允許接收鍵盤事件；一般模式與 HID 都使用 WindowsMacBridge 的這一項權限。核准後若 macOS 要求重開 App，依提示完成。",
+                                  detail: "允許 WindowsMacBridge 接收鍵盤事件。核准後若 macOS 要求重開 App，依提示完成。",
                                   actionLabel: "開啟設定") {
                         controller.requestListening(); controller.openPermissionSettings(.listening)
                     }
-                    if let notice = controller.backgroundInputNotice {
+                    if usesHID, let notice = controller.backgroundInputNotice {
                         Text(notice).font(.caption).foregroundStyle(.secondary).padding(.horizontal, 16)
                     }
                     permissionRow("螢幕錄製",
@@ -100,18 +100,18 @@ struct SettingsView: View {
                                   enabledLabel: "已核准", disabledLabel: "未核准") {
                         controller.requestLoginItem()
                     }
-                    if controller.settings.isAdvancedModeEnabled {
-                    permissionRow("WindowsMacBridge 鍵盤驅動",
-                                  verification: controller.driverVerification, required: usesHID,
-                                  location: "一般 → 登入項目與延伸功能 → 驅動程式延伸功能 → .Karabiner‑VirtualHIDDevice‑Manager",
-                                  detail: "按本列即可申請並開啟驅動設定。系統中的名稱為 .Karabiner‑VirtualHIDDevice‑Manager；開啟該開關，若要求重開機請依提示完成。",
-                                  enabledLabel: "已核准／啟用", disabledLabel: "未核准／未啟用",
-                                  actionLabel: "開啟設定") {
-                        controller.requestDriverActivation()
-                    }
-                    if let notice = controller.driverApprovalNotice {
-                        Text(notice).font(.caption).foregroundStyle(.secondary).padding(.horizontal, 16)
-                    }
+                    if usesHID {
+                        permissionRow("WindowsMacBridge 鍵盤驅動",
+                                      verification: controller.driverVerification, required: true,
+                                      location: "一般 → 登入項目與延伸功能 → 驅動程式延伸功能 → .Karabiner‑VirtualHIDDevice‑Manager",
+                                      detail: "按本列即可申請並開啟驅動設定。若系統要求重開機，請依提示完成。",
+                                      enabledLabel: "已核准／啟用", disabledLabel: "未核准／未啟用",
+                                      actionLabel: "開啟設定") {
+                            controller.requestDriverActivation()
+                        }
+                        if let notice = controller.driverApprovalNotice {
+                            Text(notice).font(.caption).foregroundStyle(.secondary).padding(.horizontal, 16)
+                        }
                     }
                 }
             }
@@ -186,12 +186,9 @@ struct SettingsView: View {
                     explanation("本機 App、Terminal 與 IDE 共用 Windows 相容操作：複製、貼上、復原、儲存、分頁、文字導覽與 Alt+Tab。遠端 Windows 與虛擬機保留 Ctrl 給 Windows 處理。")
                     Toggle("MacBook 鍵盤模式（交換內建 Fn／地球鍵與左 Ctrl）", isOn: Binding(
                         get: { controller.settings.macBookFnControlSwap }, set: { controller.setMacBookFnControlSwap($0) }))
+                    explanation("開啟後使用一般模式與 Finder 檔案操作加強。請先放開按鍵，交換只套用到本機內建鍵盤。")
                     if controller.settings.macBookFnControlSwap {
                         Text(controller.macBookKeyboardStatus.summary).font(.caption).foregroundStyle(.secondary)
-                        if let notice = controller.macBookKeyboardStatus.routingNotice {
-                            Text(notice).font(.caption).foregroundStyle(.orange)
-                        }
-                        explanation("只交換這臺 MacBook 的內建鍵盤；外接鍵盤不變。關閉或正常退出後還原，切換時請放開所有按鍵。")
                     }
                     Toggle("Finder 檔案操作加強", isOn: Binding(get: { controller.settings.finderEnabled }, set: { controller.setFinderEnabled($0) }))
                     explanation("Ctrl+X → Ctrl+V 移動檔案，F2 改名，Delete 移到垃圾桶。Shift+Delete 交由 Finder 的「立即刪除」確認視窗保護；不需要 Finder 擴充功能。")
@@ -231,12 +228,14 @@ struct SettingsView: View {
                             ForEach(InputBackend.allCases, id: \.self) { Text($0.title).tag($0) }
                         }
                         HStack {
-                            Button("安裝進階背景元件") { controller.installAdvancedBackend() }
+                            if controller.settings.usesHID {
+                                Button("安裝進階背景元件") { controller.installAdvancedBackend() }
+                            }
                             Button("移除本 App 的背景元件") { controller.uninstallAdvancedBackend() }
                         }
                         explanation("安裝需要管理員驗證；移除只處理 WindowsMacBridge，保留共用 Driver 與 Karabiner。")
-                        if let notice = controller.driverApprovalNotice { Text(notice).font(.caption).foregroundStyle(.secondary) }
                         if controller.settings.usesHID {
+                            if let notice = controller.driverApprovalNotice { Text(notice).font(.caption).foregroundStyle(.secondary) }
                             Text(controller.hidStatus.state)
                             Text("Driver：\(controller.hidStatus.driverReady ? "Ready" : "尚未就緒")；接管鍵盤：\(controller.hidStatus.capturedDevices)")
                             if !controller.hidUsesReceivingTap {
@@ -262,8 +261,8 @@ struct SettingsView: View {
                         Picker("PrintScreen", selection: Binding(get: { controller.settings.printScreenBehavior }, set: { controller.setPrintScreenBehavior($0) })) {
                             ForEach(PrintScreenBehavior.allCases, id: \.self) { Text($0.title).tag($0) }
                         }
-                        Button("詳細診斷") { controller.settingsPage = .diagnostics }
                     }
+                    Button("詳細診斷") { controller.settingsPage = .diagnostics }
                 }
             }
         }.formStyle(.grouped).scrollContentBackground(.hidden)
@@ -415,8 +414,8 @@ struct SettingsView: View {
         case .ide: "IDE 整個 App 共用完整 Windows 相容快捷鍵，包含儲存、復原／重做、搜尋、分頁與文字導覽。"
         case .remoteWindows: "讓遠端 Client 收到原按鍵，停止本機翻譯、系統動作與輸入法守護。Windows 或 Mac 目標都適用；本 App 無法從 Client 的前景程序判斷連線目標，也不替 Client 設定轉送。"
         case .virtualMachine: "讓 VM 接收原按鍵，停止本機翻譯與輸入法切換；VM 是否捕捉 Alt+Tab 由虛擬機軟體控制。"
-        case .game: "讓遊戲接收原按鍵，停止本機翻譯及輸入法切換，避免改動遊戲控制。"
-        case .disabled: "此 App 不套用任何本機翻譯或輸入法守護，適用未知或希望完全維持原生行為的 App。"
+        case .game: "保留 Ctrl+C／X／V／A 的複製、剪下、貼上與全選，其餘按鍵交給遊戲，並暫停輸入法守護。"
+        case .disabled: "只保留基本複製、剪下、貼上與全選，停用這個 App 的延伸快捷鍵與輸入法守護。"
         }
     }
 
@@ -442,7 +441,9 @@ struct SettingsView: View {
                 LabeledContent("截圖最近結果", value: controller.screenshotStatus.lastResult)
                 Text(controller.screenshotLogPath).font(.caption).textSelection(.enabled)
                 if let issue = controller.screenshotStatus.issue { Text(issue).foregroundStyle(.orange) }
-                explanation("一般模式和不限鍵盤的 HID 都需要 Event Tap 處理接收端快捷鍵。可在一般設定查看進階背景元件、驅動程式和接管狀態。")
+                if controller.settings.usesHID {
+                    explanation("不限鍵盤的 HID 透過 Event Tap 處理接收端快捷鍵。可在一般設定查看背景元件與接管狀態。")
+                }
                 LabeledContent("Secure Input", value: controller.status.secureInput ? "ON — 已停止翻譯" : "OFF")
                 explanation("macOS 的密碼或安全輸入環境啟用時，程式尊重安全邊界並停止翻譯；離開後等待按鍵放開再恢復。")
                 LabeledContent("鍵盤範圍", value: controller.settings.keyboardScope.title)

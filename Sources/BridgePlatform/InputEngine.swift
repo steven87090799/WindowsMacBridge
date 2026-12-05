@@ -151,10 +151,15 @@ public final class InputEngine: @unchecked Sendable {
     /// Fixed ring of recently reported synthetic producers. An append-only list
     /// filled after 32 short-lived posters and then hid new remote hosts until
     /// a restart or session change.
-    private var observedProducers = [Int32](repeating: 0, count: 32)
+    struct ProducerReport {
+        let observation: InputProducerInbox.Observation
+        let time: Double
+    }
+    private var observedProducers = [ProducerReport?](repeating: nil, count: 32)
     private var observedProducerNext = 0
     @MainActor public func setActivityHandler(_ handler: @escaping @MainActor @Sendable () -> Void) {
         activityHandler = handler
+        actions.onStatusChange = { [weak self] in self?.wake() }
     }
     private func notifyActivity() {
         guard activityMailbox.offer(1) else { return }
@@ -288,7 +293,7 @@ public final class InputEngine: @unchecked Sendable {
         configuration = next
 
         if configuration.restartToken != lastRestart || configuration.sessionActive != lastSessionActive {
-            for i in observedProducers.indices { observedProducers[i] = 0 }
+            for i in observedProducers.indices { observedProducers[i] = nil }
         }
         if deliveryChanged { needsRecreation = true; attemptedStart = false }
         if deviceChanged {
@@ -588,10 +593,11 @@ public final class InputEngine: @unchecked Sendable {
         let origin = configuration.inputRouting.classify(evidence, physicalBackend: configuration.physicalBackend)
         let isMouse = MouseSelectionRewriter.handles(type)
         if Self.shouldObserveProducer(evidence, origin: origin, routing: configuration.inputRouting,
-                                      isKeyboard: !isMouse, recentlyReported: observedProducers),
-           producerInbox.observe(evidence.processID) {
+                                      isKeyboard: !isMouse, recentlyReported: observedProducers, now: ProcessInfo.processInfo.systemUptime),
+           producerInbox.observe(evidence.processID, isKeyboard: !isMouse) {
             if origin == .unknown {
-                observedProducers[observedProducerNext] = evidence.processID
+                observedProducers[observedProducerNext] = ProducerReport(
+                    observation: .init(processID: evidence.processID, isKeyboard: !isMouse), time: ProcessInfo.processInfo.systemUptime)
                 observedProducerNext = (observedProducerNext + 1) % observedProducers.count
             }
             notifyActivity()
@@ -626,7 +632,7 @@ public final class InputEngine: @unchecked Sendable {
                 requestInputTick()
             }
         }
-        if type == .keyDown, recipient > 0,
+        if type == .keyDown, recipient > 0, origin != .bridgeOutput,
            event.getIntegerValueField(.keyboardEventAutorepeat) == 0,
            (key == 8 && (flags == .control || flags == .command) || key == 114 && flags == .control) {
             actions.observeNativeCopy()
@@ -637,7 +643,7 @@ public final class InputEngine: @unchecked Sendable {
         // HID's default profile transports raw keys. This second stage runs only after
         // WindowServer identifies a recipient on this Mac. Never infer it from source focus.
         let destinationPhysical = !evidence.ownEvent &&
-            configuration.destinationSemantics && evidence.processID == 0 && evidence.stateID == 1
+            configuration.destinationSemantics && evidence.isSystemHID
         let physical = origin == .physicalFallback || destinationPhysical
         let incoming: Bool
         switch origin { case .remote, .universalControl: incoming = true; default: incoming = false }
@@ -697,8 +703,9 @@ public final class InputEngine: @unchecked Sendable {
                                              target: (deliveryContext ?? configuration.context).processID)
         }
         var decision = routed.decision
-        if case .action(let action, _) = decision {
+        if case .action(let action, let ruleID) = decision {
             if localDelivery && actions.submit(action, context: configuration.context, source: routed.validity) {
+                if trace { traceResult = "queued:\(ruleID)" }
                 decision = .suppress
             } else if routed.validity?.isCurrent != false,
                       let fallback = physical ? processor.fallbackForRejectedClipboardAction(keyCode: key) :
@@ -720,7 +727,9 @@ public final class InputEngine: @unchecked Sendable {
         var result: Unmanaged<CGEvent>? = Unmanaged.passUnretained(event)
         switch decision {
         case .passThrough: traceResult = "pass"
-        case .suppress: traceResult = "suppress"; result = nil
+        case .suppress:
+            if traceResult == "processor" { traceResult = "suppress" }
+            result = nil
         case .emergencyPause:
             traceResult = "emergency-pause"
             queueReleases(); requestInputTick()
@@ -767,7 +776,7 @@ public final class InputEngine: @unchecked Sendable {
 
     static func shouldObserveProducer(_ evidence: InputOriginEvidence, origin: InputSourceClass,
                                       routing: InputRoutingSnapshot, isKeyboard: Bool,
-                                      recentlyReported: [Int32]) -> Bool {
+                                      recentlyReported: [ProducerReport?], now: @autoclosure () -> Double) -> Bool {
         guard evidence.processID > 0, !evidence.ownEvent else { return false }
         switch origin {
         case .remote:
@@ -775,7 +784,14 @@ public final class InputEngine: @unchecked Sendable {
             // keyboard event, even when a prior scan already found the host.
             return isKeyboard && !routing.observedProducerPIDs.contains(evidence.processID)
         case .unknown:
-            return !recentlyReported.contains(evidence.processID)
+            // An identity lookup can fail or its bounded queue can be full.
+            // Retry on later input. A pointer observation cannot stand in for a key.
+            let time = now()
+            return !recentlyReported.contains {
+                guard let report = $0 else { return false }
+                return report.observation.processID == evidence.processID && time - report.time < 2 &&
+                    (!isKeyboard || report.observation.isKeyboard)
+            }
         default:
             return false
         }

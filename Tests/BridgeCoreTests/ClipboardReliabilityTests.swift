@@ -119,6 +119,31 @@ struct ClipboardReliabilityTests {
         #expect(intent.isCurrent(second))
         intent.finish(second); #expect(intent.pending == 0)
     }
+    @Test func finderBasicClipboardProfilesNeverArmAFileMove() {
+        for mode: ApplicationMode in [.macOS, .disabled, .game] {
+            var context = ApplicationContext(processID: 17, bundleID: "com.apple.finder", mode: mode)
+            context.clipboardOnly = mode == .macOS
+            for key: UInt16 in [7, 9] {
+                let rule = ClipboardShortcutPolicy.match(key: key, modifiers: .control, context: context, finderEnabled: true)
+                #expect(rule?.output == .init(keyCode: key, modifiers: .command))
+                #expect(rule?.action == nil)
+            }
+        }
+    }
+    @Test func concurrentCutsLeaveExactlyOneCurrentTicket() async {
+        let intent = FinderClipboardIntent()
+        let tickets = await withTaskGroup(of: UInt64.self, returning: [UInt64].self) { group in
+            for _ in 0..<128 { group.addTask { intent.beginCut() } }
+            var tickets: [UInt64] = []
+            for await ticket in group { tickets.append(ticket) }
+            return tickets
+        }
+        #expect(Set(tickets).count == tickets.count)
+        let current = intent.pending
+        #expect(tickets.filter(intent.isCurrent) == [current])
+        for ticket in tickets where ticket != current { intent.finish(ticket) }
+        #expect(intent.isCurrent(current))
+    }
     @Test func copyIsSynchronousInFinderAndTerminal() {
         for context in [ApplicationContext(processID: 17, bundleID: "com.apple.finder", mode: .macOS),
                         .init(processID: 18, bundleID: "com.apple.Terminal", mode: .terminal)] {
