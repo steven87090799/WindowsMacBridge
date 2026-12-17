@@ -1,4 +1,5 @@
 import CoreGraphics
+import IOKit.hidsystem
 import BridgeCore
 
 /// Input-thread confined. Translate only pointer events, never the held keyboard
@@ -15,6 +16,7 @@ struct MouseSelectionRewriter {
         var processID: Int64
         var stateID: Int64
         var target: ApplicationContext
+        var commandSide: UInt64
         var dragModifiers: Modifiers?
     }
     // One physical stream plus the routing snapshot's bounded 32 producers.
@@ -22,6 +24,18 @@ struct MouseSelectionRewriter {
 
     mutating func invalidate() {
         for i in presses.indices { presses[i] = nil }
+    }
+
+    /// Discovery or exit of another process must not split a held gesture.
+    mutating func reconcileSources(from old: InputRoutingSnapshot, to new: InputRoutingSnapshot) {
+        for index in presses.indices {
+            guard let press = presses[index], press.processID > 0 else { continue }
+            let original = old.producers.first { $0.processID == press.processID }
+            let current = new.producers.first { $0.processID == press.processID }
+            if original != current || current?.work.isCurrentWithoutWaiting != true {
+                presses[index] = nil
+            }
+        }
     }
 
     @discardableResult
@@ -49,18 +63,26 @@ struct MouseSelectionRewriter {
         }
 
         let flags = InputEngine.modifiers(event.flags)
+        let commandSide: UInt64
         if event.type == .leftMouseDown {
             // Only Ctrl or Ctrl+Shift; preserve Command, Option-drag and other chords.
             guard flags.subtracting(.shift) == .control,
                   let slot = presses.firstIndex(where: { $0 == nil }) else { return false }
-            presses[slot] = Press(processID: pid, stateID: state, target: context)
+            // Carry the physical side through mouse-up even if Ctrl is released
+            // first. A remote source with aggregate flags has no side to infer.
+            let left = event.flags.rawValue & UInt64(NX_DEVICELCTLKEYMASK) != 0
+            let right = event.flags.rawValue & UInt64(NX_DEVICERCTLKEYMASK) != 0
+            commandSide = (left ? UInt64(NX_DEVICELCMDKEYMASK) : 0) |
+                (right ? UInt64(NX_DEVICERCMDKEYMASK) : 0)
+            presses[slot] = Press(processID: pid, stateID: state, target: context, commandSide: commandSide)
         } else {
             // Keep the selected click's drag/up paired even if Ctrl is released first.
             // Another source or recipient cannot inherit the translated press.
-            guard previous?.target == context else {
+            guard let previous, previous.target == context else {
                 if let existing { presses[existing] = nil }
                 return false
             }
+            commandSide = previous.commandSide
         }
         var output = flags.subtracting(.control).union(.command)
         if context.bundleID == "com.apple.finder", let existing, event.type != .leftMouseDown {
@@ -73,7 +95,15 @@ struct MouseSelectionRewriter {
             }
             if let drag { output = flags.subtracting([.control, .command, .shift]).union(drag) }
         }
-        event.flags = InputEngine.replacingModifiers(event.flags, with: output)
+        var translated = InputEngine.replacingModifiers(event.flags, with: output)
+        if output.contains(.shift) {
+            let shiftSides = UInt64(NX_DEVICELSHIFTKEYMASK | NX_DEVICERSHIFTKEYMASK)
+            translated.insert(CGEventFlags(rawValue: event.flags.rawValue & shiftSides))
+        }
+        if output.contains(.command) {
+            translated.insert(CGEventFlags(rawValue: commandSide))
+        }
+        event.flags = translated
         event.setIntegerValueField(.eventSourceUserData, value: EventRewriter.generatedEventMarker)
         return true
     }
@@ -91,9 +121,7 @@ struct MouseSelectionRewriter {
             guard producer.work.isCurrentWithoutWaiting else { return false }
             switch producer.semantics {
             case .windows: return true
-            case .automatic:
-                return producer.confidence == .known &&
-                    (producer.transport == .vnc || producer.transport == .googleRemoteDesktop)
+            case .automatic: return producer.allowsAutomaticWindowsRules
             case .macOS, .alreadyTranslated: return false
             }
         case .bridgeOutput, .virtualPassThrough, .unknown: return false

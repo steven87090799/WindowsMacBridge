@@ -27,6 +27,19 @@ WindowsMacBridge App ── 設定 / 權限 / 前景 App / session
 
 同一份 [Package.swift](../Package.swift) 建置 App、HIDRuntime 和測試。開發 App 包含 FinderSync 擴充，但一般 Finder 快捷鍵無需開啟它。完整 ZIP 與 DMG 在 App 內附加選配的 HID 安裝材料，流程見 [HID 後端](../Tools/HIDBackend/README.md)。
 
+## 輸入事件的處理時機
+
+「照片」的 Ctrl＋左鍵曾出現快顯選單。外接鍵盤實測中，原本在 annotated 階段改寫後，左鍵事件已是 ⌘（補齊左側位元後為 0x100008），但同一刻的 session 狀態仍為 Ctrl（0x40001）。在 session 入口改寫後，兩者均為 0x100008，多選成功。新增規則時需確認決定行為的是哪個處理階段，並以 App 的實際結果驗收。
+
+| 輸入 | 處理位置與約束 |
+| --- | --- |
+| Ctrl＋左鍵與 Finder 拖曳 | InputEngine 在 cgSessionEventTap 入口接收左鍵按下、拖曳與放開。MouseSelectionRewriter 核對當次來源與接收 PID，按住期間綁定原手勢。缺少可信接收者時原樣通過。右鍵和中鍵不在攔截範圍。 |
+| 一般快捷鍵與 Finder 操作 | 鍵盤在 cgAnnotatedSessionEventTap 核對目的地。App 快捷鍵由 EventRewriter 處理，延後的 Finder／AX 操作由 ShortcutActionDispatcher 再確認目標。 |
+| 系統快捷鍵與切換器 | NativeSessionEmitter 將須由系統解讀的組合送回 session，附加來源標記以免二次翻譯。新增系統規則時同步檢查 HID 的 transportSystemRule。 |
+| 截圖 | ScreenshotManager 核對來源、接收者與按鍵配對，對應截圖工作或原生截圖檔案。驗收需核對一次觸發只建立一次工作。 |
+
+兩個輸入攔截器分別檢查位置與完整事件遮罩，停用回報要恢復對應的攔截器。新來源加入時只淘汰失效或被取代的手勢。測試入口見 MouseSelectionTests、KeyboardEventTapCoverageTests、NativeSessionEmitterTests 與[實機驗收清單](ReleaseHardwareChecklist.md)。
+
 ## 修改輸入時要保留的契約
 
 - 輸入執行緒使用最新的設定快照。合併喚醒後必須取到最新 mailbox revision。查詢程序、簽章或 AX 焦點等工作移出鍵盤回呼，晚到結果要確認來源、焦點及狀態仍有效。

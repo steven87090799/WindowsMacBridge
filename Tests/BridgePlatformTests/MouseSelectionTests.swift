@@ -4,13 +4,60 @@ import BridgeCore
 @testable import BridgePlatform
 
 struct MouseSelectionTests {
-    @Test func inputTapSubscribesToClickReleaseAndDragAsWellAsKeyboard() {
-        #expect(KeyboardEventTapCoverage.includesKeyboardEvents(InputEngine.eventMask))
-        for type in [CGEventType.leftMouseDown, .leftMouseUp, .leftMouseDragged] {
-            #expect(InputEngine.eventMask & (1 << type.rawValue) != 0)
-        }
-        #expect(InputEngine.eventMask & (1 << CGEventType.mouseMoved.rawValue) == 0)
+    @Test func onlyLeftGesturesRunBeforeWindowServerResolvesControlClick() {
+        let pointer = InputEngine.TapKind.pointer
+        let keyboard = InputEngine.TapKind.keyboard
+        #expect(pointer.location == .cgSessionEventTap)
+        #expect(pointer.placement == .headInsertEventTap)
+        #expect(keyboard.location == .cgAnnotatedSessionEventTap)
+        #expect(keyboard.mask == KeyboardEventTapCoverage.requiredEvents)
+        let events: [CGEventType] = [.leftMouseDown, .leftMouseDragged, .leftMouseUp]
+        #expect(pointer.mask == events.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) })
+        #expect(pointer.mask & keyboard.mask == 0)
     }
+
+    @Test func pointerReadinessRequiresAllThreeEventsAtSessionEntry() {
+        let pointer = InputEngine.TapKind.pointer
+        var entry = CGEventTapInformation()
+        entry.tappingProcess = 123
+        entry.options = .defaultTap
+        entry.enabled = true
+        entry.eventsOfInterest = pointer.mask
+        func verified(_ info: CGEventTapInformation) -> Bool {
+            KeyboardEventTapCoverage.isVerified([info], processID: 123, tapPoint: pointer.location,
+                                                 requiredMask: pointer.mask)
+        }
+        entry.tapPoint = .cgAnnotatedSessionEventTap
+        #expect(!verified(entry))
+        entry.tapPoint = .cgSessionEventTap
+        #expect(verified(entry))
+        entry.eventsOfInterest &= ~(1 << CGEventType.leftMouseUp.rawValue)
+        #expect(!verified(entry))
+    }
+
+    @Test func photosMatchesPhysicalCommandOnBothSidesThroughEarlyRelease() throws {
+        var config = configuration()
+        config.context.bundleID = "com.apple.Photos"
+        for (control, command): (UInt64, UInt64) in [(0x40001, 0x100008), (0x42000, 0x100010)] {
+            var rewriter = MouseSelectionRewriter()
+            for type in [CGEventType.leftMouseDown, .leftMouseDragged, .leftMouseUp] {
+                let click = try event(type, flags: CGEventFlags(rawValue: type == .leftMouseDown ? control : 0))
+                #expect(apply(click, to: &rewriter, config: config))
+                #expect(click.flags.rawValue == command)
+                #expect(EventRewriter.isGeneratedByBridge(click))
+                #expect(!apply(click, to: &rewriter, config: config))
+            }
+            for type in [CGEventType.rightMouseDown, .rightMouseDragged, .rightMouseUp] {
+                let right = try #require(CGEvent(mouseEventSource: nil, mouseType: type,
+                    mouseCursorPosition: .zero, mouseButton: .right))
+                right.flags = CGEventFlags(rawValue: control)
+                #expect(!apply(right, to: &rewriter, config: config))
+                #expect(right.flags.rawValue == control)
+                #expect(right.getIntegerValueField(.mouseEventButtonNumber) == 1)
+            }
+        }
+    }
+
     private func configuration() -> EngineConfiguration {
         var config = EngineConfiguration()
         config.enabled = true
@@ -52,7 +99,7 @@ struct MouseSelectionTests {
                 let click = try event(type, flags: CGEventFlags(rawValue: CGEventFlags.maskControl.rawValue | 0x2001))
                 let timestamp = click.timestamp
                 #expect(apply(click, to: &rewriter, config: config))
-                #expect(click.flags == .maskCommand)
+                #expect(click.flags.rawValue == 0x100018)
                 #expect(click.type == type && click.location == CGPoint(x: 42, y: 84))
                 #expect(click.timestamp == timestamp)
                 #expect(click.getIntegerValueField(.mouseEventClickState) == 1)
@@ -60,6 +107,21 @@ struct MouseSelectionTests {
             }
         }
     }
+    @Test func shiftSelectionKeepsThePhysicalShiftSideAndDoesNotChangeNativeCommand() throws {
+        var config = configuration()
+        config.context.bundleID = "com.apple.Photos"
+        var rewriter = MouseSelectionRewriter()
+        for type in [CGEventType.leftMouseDown, .leftMouseUp] {
+            let click = try event(type, flags: CGEventFlags(rawValue: 0x60003))
+            #expect(apply(click, to: &rewriter, config: config))
+            #expect(click.flags.rawValue == 0x12000a)
+        }
+        let native = try event(.leftMouseDown, flags: CGEventFlags(rawValue: 0x100008))
+        #expect(!apply(native, to: &rewriter, config: config))
+        #expect(native.flags.rawValue == 0x100008)
+        #expect(!EventRewriter.isGeneratedByBridge(native))
+    }
+
     @Test func windowsGoogleRemoteCtrlClickUsesItsOwnPointerFlags() throws {
         var rewriter = MouseSelectionRewriter(), config = configuration()
         config.inputRouting = InputRoutingSnapshot(producers: [producer()])
@@ -126,6 +188,28 @@ struct MouseSelectionTests {
         config.inputRouting = InputRoutingSnapshot(producers: [producer(semantics: .windows, confidence: .unknown, transport: .generic)])
         #expect(apply(try event(.leftMouseDown, pid: 42), to: &rewriter, config: config))
     }
+    @Test func discoveryDoesNotCancelOtherGesturesOrTransferThemToAReplacementPID() throws {
+        var rewriter = MouseSelectionRewriter(), config = configuration()
+        let initial = producer(transport: .vnc)
+        config.inputRouting = InputRoutingSnapshot(producers: [initial])
+        let unrelated = RemoteProducer(processID: 84, identity: "other", session: 1, revision: 1,
+            transport: .generic, confidence: .unknown)
+        for pid: Int64 in [0, 42] {
+            #expect(apply(try event(.leftMouseDown, pid: pid), to: &rewriter, config: config))
+        }
+        let expanded = InputRoutingSnapshot(producers: [unrelated, initial])
+        rewriter.reconcileSources(from: config.inputRouting, to: expanded)
+        config.inputRouting = expanded
+        for pid: Int64 in [0, 42] {
+            #expect(apply(try event(.leftMouseDragged, pid: pid), to: &rewriter, config: config))
+        }
+        let replaced = InputRoutingSnapshot(producers: [producer(transport: .vnc)])
+        rewriter.reconcileSources(from: expanded, to: replaced)
+        config.inputRouting = replaced
+        #expect(!apply(try event(.leftMouseUp, pid: 42), to: &rewriter, config: config))
+        #expect(apply(try event(.leftMouseUp), to: &rewriter, config: config))
+    }
+
     @Test func revokedSourceAndAnotherSourceCannotReuseHeldClick() throws {
         var rewriter = MouseSelectionRewriter(), config = configuration()
         let remote = producer()

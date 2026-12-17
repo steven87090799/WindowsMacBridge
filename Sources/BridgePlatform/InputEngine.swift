@@ -104,7 +104,21 @@ private final class EngineMailbox: @unchecked Sendable {
 /// @unchecked Sendable is confined here: mutable event state belongs exclusively to run().
 /// Only mailbox methods are callable across threads. No actor hops or I/O inside callback.
 public final class InputEngine: @unchecked Sendable {
-    static let eventMask = KeyboardEventTapCoverage.requiredEvents | MouseSelectionRewriter.events
+    // WindowServer resolves Control-click before annotated delivery. Keep the
+    // entire pointer gesture at session entry. Keyboard routing still needs
+    // the annotated recipient and must never consume an early pointer event.
+    enum TapKind {
+        case keyboard, pointer
+        var location: CGEventTapLocation {
+            self == .pointer ? .cgSessionEventTap : .cgAnnotatedSessionEventTap
+        }
+        var mask: CGEventMask {
+            self == .pointer ? MouseSelectionRewriter.events : KeyboardEventTapCoverage.requiredEvents
+        }
+        var placement: CGEventTapPlacement {
+            self == .pointer ? .headInsertEventTap : .tailAppendEventTap
+        }
+    }
     private let mailbox = EngineMailbox()
     private var configuration = EngineConfiguration()
     private var revision: UInt64 = .max
@@ -120,6 +134,8 @@ public final class InputEngine: @unchecked Sendable {
     private var status = EngineStatus()
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
+    private var pointerTap: CFMachPort?
+    private var pointerSource: CFRunLoopSource?
     private var maintenanceSource: CFRunLoopSource?
     private var inputAuthorizationCheckRequested = false
     private var lastTrust = false
@@ -288,7 +304,11 @@ public final class InputEngine: @unchecked Sendable {
         let pointerSourcesChanged = configuration.inputRouting.producers != next.inputRouting.producers
         let deliveryChanged = configuration.destinationSemantics != next.destinationSemantics
         let preserveModifiers = next.preservesModifiers(from: configuration)
-        if pointerSourcesChanged || deviceChanged { mouseSelection.invalidate() }
+        if deviceChanged {
+            mouseSelection.invalidate()
+        } else if pointerSourcesChanged {
+            mouseSelection.reconcileSources(from: configuration.inputRouting, to: next.inputRouting)
+        }
         if configuration.context != next.context { deliveryContext = nil }
         configuration = next
 
@@ -460,7 +480,8 @@ public final class InputEngine: @unchecked Sendable {
             !status.secureInput && processor.isAwaitingNeutral && hardwareIsNeutral() {
             processor.reconcileNeutralHardware()
         }
-        status.tapActive = tap.map { CGEvent.tapIsEnabled(tap: $0) } ?? false
+        status.tapActive = tap.map { CGEvent.tapIsEnabled(tap: $0) } == true &&
+            pointerTap.map { CGEvent.tapIsEnabled(tap: $0) } == true
         status.awaitingNeutral = processor.isAwaitingNeutral
         status.processed = processor.processedCount &+ remote.processedCount
         status.translated = processor.translatedCount &+ remote.translatedCount
@@ -522,42 +543,62 @@ public final class InputEngine: @unchecked Sendable {
     }
 
     private func createTap() {
-        let mask = Self.eventMask
-        let callback: CGEventTapCallBack = { _, type, event, userInfo in
+        let keyboardCallback: CGEventTapCallBack = { _, type, event, userInfo in
             guard let userInfo else { return Unmanaged.passUnretained(event) }
             let engine = Unmanaged<InputEngine>.fromOpaque(userInfo).takeUnretainedValue()
-            return engine.handle(type, event: event)
+            return engine.handle(type, event: event, kind: .keyboard)
         }
-        // Recipient evidence is available at annotated delivery. System shortcuts
-        // use a narrow native-session emitter after this destination check.
-        guard let created = CGEvent.tapCreate(tap: .cgAnnotatedSessionEventTap, place: .tailAppendEventTap,
-                                              options: .defaultTap, eventsOfInterest: CGEventMask(mask),
-                                              callback: callback, userInfo: Unmanaged.passUnretained(self).toOpaque()),
-              let runSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, created, 0) else {
+        let pointerCallback: CGEventTapCallBack = { _, type, event, userInfo in
+            guard let userInfo else { return Unmanaged.passUnretained(event) }
+            let engine = Unmanaged<InputEngine>.fromOpaque(userInfo).takeUnretainedValue()
+            return engine.handle(type, event: event, kind: .pointer)
+        }
+        guard let keyboard = installTap(.keyboard, callback: keyboardCallback) else {
             tapAuthorizationFault = true
             status.fault = "鍵盤事件尚未就緒；請確認輔助功能與輸入監控。"
             return
         }
-        tap = created; source = runSource
-        CFRunLoopAddSource(CFRunLoopGetCurrent(), runSource, .commonModes)
-        CGEvent.tapEnable(tap: created, enable: true)
-        guard KeyboardEventTapCoverage.currentProcessIsVerified(tap: created) else {
+        (tap, source) = keyboard
+        guard let pointer = installTap(.pointer, callback: pointerCallback) else {
             destroyTap()
             tapAuthorizationFault = true
-            status.fault = "鍵盤事件尚未就緒；請確認輔助功能與輸入監控。"
+            status.fault = "滑鼠事件尚未就緒；請確認輔助功能與輸入監控後重啟引擎。"
             return
         }
+        (pointerTap, pointerSource) = pointer
         processor.invalidate()
+    }
+
+    private func installTap(_ kind: TapKind, callback: CGEventTapCallBack) -> (CFMachPort, CFRunLoopSource)? {
+        guard let port = CGEvent.tapCreate(tap: kind.location, place: kind.placement, options: .defaultTap,
+            eventsOfInterest: kind.mask, callback: callback, userInfo: Unmanaged.passUnretained(self).toOpaque())
+        else { return nil }
+        guard let runSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0) else {
+            CFMachPortInvalidate(port)
+            return nil
+        }
+        CFRunLoopAddSource(CFRunLoopGetCurrent(), runSource, .commonModes)
+        CGEvent.tapEnable(tap: port, enable: true)
+        guard KeyboardEventTapCoverage.currentProcessIsVerified(tap: port, tapPoint: kind.location,
+                                                                 requiredMask: kind.mask) else {
+            CFRunLoopRemoveSource(CFRunLoopGetCurrent(), runSource, .commonModes)
+            CFMachPortInvalidate(port)
+            return nil
+        }
+        return (port, runSource)
     }
 
     private func destroyTap() {
         mouseSelection.invalidate()
         if let tap { CGEvent.tapEnable(tap: tap, enable: false); CFMachPortInvalidate(tap) }
         if let source { CFRunLoopRemoveSource(CFRunLoopGetCurrent(), source, .commonModes) }
+        if let pointerTap { CGEvent.tapEnable(tap: pointerTap, enable: false); CFMachPortInvalidate(pointerTap) }
+        if let pointerSource { CFRunLoopRemoveSource(CFRunLoopGetCurrent(), pointerSource, .commonModes) }
+        pointerTap = nil; pointerSource = nil
         tap = nil; source = nil
     }
 
-    private func handle(_ type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+    private func handle(_ type: CGEventType, event: CGEvent, kind: TapKind) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             inputAuthorizationCheckRequested = true
             queueReleases(); requestInputTick()
@@ -565,8 +606,10 @@ public final class InputEngine: @unchecked Sendable {
             actionEpoch &+= 1
             if configuration.enabled && configuration.sessionActive && status.accessibility &&
                 !status.secureInput && !status.emergencyPaused && status.fault == nil &&
-                recovery.mayRetry(at: ProcessInfo.processInfo.systemUptime), let tap {
-                CGEvent.tapEnable(tap: tap, enable: true)
+                recovery.mayRetry(at: ProcessInfo.processInfo.systemUptime),
+                let disabled = kind == .pointer ? pointerTap : tap {
+                CGEvent.tapEnable(tap: disabled, enable: true)
+                if !CGEvent.tapIsEnabled(tap: disabled) { status.fault = "事件攔截恢復失敗；請重啟引擎。" }
             } else {
                 status.fault = "Event Tap 已停用；請放開按鍵後重新啟動。"
             }
@@ -591,7 +634,7 @@ public final class InputEngine: @unchecked Sendable {
                                            stateID: event.getIntegerValueField(.eventSourceStateID),
                                            ownEvent: event.getIntegerValueField(.eventSourceUnixProcessID) == Int64(getpid()))
         let origin = configuration.inputRouting.classify(evidence, physicalBackend: configuration.physicalBackend)
-        let isMouse = MouseSelectionRewriter.handles(type)
+        let isMouse = kind == .pointer
         if Self.shouldObserveProducer(evidence, origin: origin, routing: configuration.inputRouting,
                                       isKeyboard: !isMouse, recentlyReported: observedProducers, now: ProcessInfo.processInfo.systemUptime),
            producerInbox.observe(evidence.processID, isKeyboard: !isMouse) {
@@ -606,6 +649,10 @@ public final class InputEngine: @unchecked Sendable {
         if isMouse {
             let active = configuration.enabled && configuration.hostAllowsTranslation && status.fault == nil &&
                 !status.emergencyPaused && !processor.manualPassThrough
+            if active, type == .leftMouseDown, recipient > 0, recipient != configuration.context.processID,
+               configuration.recipients[recipient] == nil, recipientInbox.observe(recipient, isKeyboard: false) {
+                notifyActivity()
+            }
             mouseSelection.apply(to: event, origin: origin, configuration: configuration, active: active)
             return Unmanaged.passUnretained(event)
         }
