@@ -36,7 +36,7 @@ WindowsMacBridge App ── 設定 / 權限 / 前景 App / session
 | Ctrl＋左鍵與 Finder 拖曳 | InputEngine 在 cgSessionEventTap 入口接收左鍵按下、拖曳與放開。MouseSelectionRewriter 核對當次來源與接收 PID，按住期間綁定原手勢。缺少可信接收者時原樣通過。右鍵和中鍵不在攔截範圍。 |
 | 一般快捷鍵與 Finder 操作 | 鍵盤在 cgAnnotatedSessionEventTap 核對目的地。App 快捷鍵由 EventRewriter 處理，延後的 Finder／AX 操作由 ShortcutActionDispatcher 再確認目標。 |
 | 系統快捷鍵與切換器 | NativeSessionEmitter 將須由系統解讀的組合送回 session，附加來源標記以免二次翻譯。新增系統規則時同步檢查 HID 的 transportSystemRule。 |
-| 截圖 | ScreenshotManager 核對來源、接收者與按鍵配對，對應截圖工作或原生截圖檔案。驗收需核對一次觸發只建立一次工作。 |
+| 截圖 | ScreenshotKeyListener 在獨立執行緒共用一個 annotated 入口，先篩快捷鍵，再核對來源、接收者與按鍵配對。ScreenshotManager 在主執行緒複核政策版本，啟動一次擷取。Shift＋⌘＋4 也由擷取程式完成，不監看桌面或其他截圖目錄。 |
 
 兩個輸入攔截器分別檢查位置與完整事件遮罩，停用回報要恢復對應的攔截器。新來源加入時只淘汰失效或被取代的手勢。測試入口見 MouseSelectionTests、KeyboardEventTapCoverageTests、NativeSessionEmitterTests 與[實機驗收清單](ReleaseHardwareChecklist.md)。
 

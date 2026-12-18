@@ -21,6 +21,14 @@ private final class CaptureJobFixture: ScreenshotCaptureJob, @unchecked Sendable
     }
 }
 @MainActor struct ScreenshotRuntimeTests {
+    private func writeValidCapture(_ driver: CaptureDriverFixture) throws -> URL {
+        let url = try #require(driver.url)
+        let bitmap = try #require(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 8, pixelsHigh: 8,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+        try #require(bitmap.representation(using: .png, properties: [:])).write(to: url)
+        return url
+    }
     @Test func pauseBackendSecureSessionAndDisableCancelActualManagerClipboardCommit() async throws {
         for change in 0..<6 {
             let driver = CaptureDriverFixture()
@@ -36,6 +44,7 @@ private final class CaptureJobFixture: ScreenshotCaptureJob, @unchecked Sendable
             manager.applyRuntimePolicy(coordinator.transition(input), windowsKey: .option, printScreen: .snipping)
             manager.requestCapture(.region)
             #expect(driver.launches == 1)
+            let path = try writeValidCapture(driver)
             switch change {
             case 0: input.paused = true
             case 1: input.backend = .eventTap; input.paused = true // suppress real tap creation in this test
@@ -47,7 +56,8 @@ private final class CaptureJobFixture: ScreenshotCaptureJob, @unchecked Sendable
             manager.applyRuntimePolicy(coordinator.transition(input), windowsKey: .option, printScreen: .snipping)
             #expect(driver.job.cancellations.contains(.policyCancelled))
             driver.completion?(0, nil)
-            for _ in 0..<5 { await Task.yield() }
+            for _ in 0..<500 where FileManager.default.fileExists(atPath: path.path) { try await Task.sleep(for: .milliseconds(2)) }
+            #expect(!FileManager.default.fileExists(atPath: path.path))
             #expect(board.changeCount == before && board.string(forType: .string) == "keep original")
             manager.stop()
         }
@@ -66,7 +76,7 @@ private final class CaptureJobFixture: ScreenshotCaptureJob, @unchecked Sendable
             let before = board.changeCount
             manager.requestCapture(.region)
             driver.completion?(1, failure)
-            for _ in 0..<10 { await Task.yield() }
+            for _ in 0..<500 where manager.status.lastResult != failure.rawValue { try await Task.sleep(for: .milliseconds(2)) }
             #expect(manager.status.lastResult == failure.rawValue)
             #expect(board.changeCount == before)
             manager.stop()
@@ -86,10 +96,12 @@ private final class CaptureJobFixture: ScreenshotCaptureJob, @unchecked Sendable
         let origin = SourceWorkGate(), frame = SourceWorkGate()
         manager.requestCapture(.fullScreen, source: .init(origin: origin, frame: frame))
         #expect(driver.launches == 1)
+        let path = try writeValidCapture(driver)
         origin.invalidate(); manager.applyInputRouting(.init())
         #expect(driver.job.cancellations.contains(.policyCancelled))
         driver.completion?(0,nil)
-        for _ in 0..<10 { await Task.yield() }
+        for _ in 0..<500 where FileManager.default.fileExists(atPath: path.path) { try await Task.sleep(for: .milliseconds(2)) }
+        #expect(!FileManager.default.fileExists(atPath: path.path))
         #expect(board.changeCount == before)
         manager.stop()
     }

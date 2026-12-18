@@ -30,6 +30,11 @@ extension View {
         rebuildMaterial()
     }
 
+    isolated deinit {
+        NSWorkspace.shared.notificationCenter.removeObserver(self,
+            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
+    }
+
     @objc private func displayOptionsChanged() {
         DispatchQueue.main.async { [weak self] in self?.rebuildMaterial() }
     }

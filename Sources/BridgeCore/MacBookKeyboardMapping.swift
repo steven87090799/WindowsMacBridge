@@ -30,6 +30,11 @@ public struct NativeKeyMapping: Codable, Equatable, Sendable {
 
 /// Apple's vendor Fn usages and USB left Control. No Command/Option/right Control changes.
 public enum MacBookFnControlMapping {
+    public static let maximumPairs = 256
+    public static func valid(_ pairs: [NativeKeyMapping]) -> Bool {
+        pairs.count <= maximumPairs && Set(pairs.map(\.source)).count == pairs.count &&
+            pairs.allSatisfy { $0.source <= Int64.max && $0.destination <= Int64.max }
+    }
     public static let fn: UInt64 = 0xff00000003
     public static let vendorFn: UInt64 = 0xff0100000003
     public static let leftControl: UInt64 = 0x7000000e0

@@ -16,7 +16,8 @@ bridge_release="${BRIDGE_RELEASE_VERSION:-$bridge_version-preview.1}"
 bridge_name="WindowsMacBridge-$bridge_release-macos-arm64"
 bridge_output="$task_root/build/download/$bridge_name.dmg"
 [[ ! -e "$bridge_output" && ! -e "$bridge_output.sha256" ]] || { echo 'DMG output exists; left unchanged.' >&2; exit 1; }
-bridge_stage="$(mktemp -d "$task_scratch/drag-install.XXXXXX")"
+mkdir -p "$task_root/build/download"
+bridge_stage="$(mktemp -d "$task_root/build/download/.drag-install.XXXXXX")"
 trap 'rm -rf "$bridge_stage"' EXIT
 mkdir -p "$bridge_stage/Volume" "$task_root/build/download"
 ditto --noextattr --norsrc "$bridge_app" "$bridge_stage/Volume/WindowsMacBridge.app"
@@ -28,7 +29,6 @@ hdiutil create -volname WindowsMacBridge -srcfolder "$bridge_stage/Volume" \
     -format UDZO "$bridge_stage/$bridge_name.dmg"
 echo 'Verifying drag-install DMG'
 hdiutil verify "$bridge_stage/$bridge_name.dmg"
-cp "$bridge_stage/$bridge_name.dmg" "$bridge_output"
-(cd "$(dirname "$bridge_output")" && shasum -a 256 "$(basename "$bridge_output")") > "$bridge_output.sha256"
+python3 scripts/publish-archive.py "$bridge_stage/$bridge_name.dmg" "$bridge_output"
 printf '%s\n' "$bridge_output" > build/DMG_PATH.txt
 printf 'Packaged drag-install App (not installed): %s\n' "$bridge_output"

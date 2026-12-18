@@ -96,8 +96,8 @@ import json, sys
 with open(sys.argv[1]) as source:
     report = json.load(source)
 if report.get('loaded_ocr_frameworks') != []:
-    raise SystemExit('GUI must not load OCR frameworks; App packaging stopped.')
-print('GUI OCR frameworks: none')
+    raise SystemExit('Metadata self-check loaded OCR frameworks. App packaging stopped.')
+print('Metadata self-check loaded no OCR frameworks (GUI not launched)')
 PY
 bridge_final="$task_scratch/Artifacts/WindowsMacBridge.app"
 bridge_previous="$task_scratch/Artifacts/.WindowsMacBridge-previous-$$.app"

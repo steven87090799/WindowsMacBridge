@@ -41,3 +41,37 @@ public enum ScreenshotPreviewPreparation {
         }
     }
 }
+
+/// ImageIO is synchronous. Keep one running decode and at most one waiting request.
+@MainActor final class ScreenshotThumbnailQueue {
+    private struct Job {
+        let bytes: Data
+        let work: @Sendable (Data) -> Data?
+        let result: CheckedContinuation<Data?, Never>
+    }
+    private var pending: Job?
+    private var running = false
+    func prepare(_ bytes: Data, using work: @escaping @Sendable (Data) -> Data?) async -> Data? {
+        guard !Task.isCancelled else { return nil }
+        return await withCheckedContinuation { result in
+            pending?.result.resume(returning: nil)
+            pending = Job(bytes: bytes, work: work, result: result)
+            runNext()
+        }
+    }
+    func cancelPending() {
+        pending?.result.resume(returning: nil)
+        pending = nil
+    }
+    private func runNext() {
+        guard !running, let job = pending else { return }
+        running = true
+        pending = nil
+        Task {
+            let value = await Task.detached(priority: .utility) { job.work(job.bytes) }.value
+            job.result.resume(returning: value)
+            running = false
+            runNext()
+        }
+    }
+}

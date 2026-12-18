@@ -125,21 +125,25 @@ struct HIDTranslationTests {
         _ = e.observe(device: 1, page: 7, usage: 0xe0, down: true)
         #expect(output(&e).keyCount == 0)
     }
-    @Test func interleavedTwoKeyboardTransitionsEventuallyReleaseEverything() {
+    @Test(arguments: [UInt64(0x0ddc0ffeebadf00d), UInt64(0xabcdef01)])
+    func interleavedTwoKeyboardTransitionsEventuallyReleaseEverything(initial: UInt64) {
         var e = engine()
         let usages: [UInt16] = [0xe0, 0xe1, 0xe2, 6, 25, 0x2b]
         var held = Array(repeating: Array(repeating: false, count: usages.count), count: 2)
-        var seed: UInt64 = 0x0ddc0ffeebadf00d
+        var seed = initial
+        var visited = Set<Int>(), overlaps = Set<Int>()
         func random() -> UInt64 {
             seed = seed &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
-            return seed
+            return seed >> 32
         }
         var report = HIDOutput()
         for step in 0..<100_000 {
             let choice = random() % 100
             if choice < 85 {
                 let device = Int(random() % 2), key = Int(random() % UInt64(usages.count))
+                visited.insert(device * usages.count + key)
                 held[device][key].toggle()
+                if held[0][key] && held[1][key] { overlaps.insert(key) }
                 _ = e.observe(device: UInt64(device + 1), page: 7, usage: usages[key], down: held[device][key])
             } else if choice < 92 {
                 let mode: ApplicationMode = random() & 1 == 0 ? .macOS : .remoteWindows
@@ -162,6 +166,7 @@ struct HIDTranslationTests {
                 #expect(Set(keys).count == keys.count)
             }
         }
+        #expect(visited.count == 12 && overlaps.count == 6)
         for device in 0..<2 {
             for key in usages.indices where held[device][key] {
                 _ = e.observe(device: UInt64(device + 1), page: 7, usage: usages[key], down: false)

@@ -8,14 +8,26 @@ import HIDProtocol
 /// held until `acknowledge()`; `dropClients()` invalidates the server side.
 private final class FakeHelper: NSObject, HIDHelperProtocol, NSXPCListenerDelegate, @unchecked Sendable {
     private let lock = NSLock()
+    private var heldReplies = [(Data) -> Void]()
     private var stopReplies: [() -> Void] = []
     private var accepted: [NSXPCConnection] = []
     private var configureCount = 0
     let listener = NSXPCListener.anonymous()
-    override init() { super.init(); listener.delegate = self; listener.resume() }
+    let invalidReply: Bool, withholdReply: Bool
+    init(invalidReply: Bool = false, withholdReply: Bool = false) {
+        self.withholdReply = withholdReply
+        self.invalidReply = invalidReply; super.init(); listener.delegate = self; listener.resume() }
     var configurations: Int { lock.lock(); defer { lock.unlock() }; return configureCount }
     var stopRequests: Int { lock.lock(); defer { lock.unlock() }; return stopReplies.count }
-    func acknowledge() { lock.lock(); let replies = stopReplies; stopReplies.removeAll(); lock.unlock(); replies.forEach { $0() } }
+    func acknowledge() {
+        lock.lock()
+        let replies = stopReplies, late = heldReplies
+        stopReplies.removeAll()
+        heldReplies.removeAll()
+        lock.unlock()
+        replies.forEach { $0() }
+        late.forEach { $0(Data()) }
+    }
     func dropClients() { lock.lock(); let peers = accepted; lock.unlock(); peers.forEach { $0.invalidate() } }
     func shutdown() { acknowledge(); dropClients(); listener.invalidate() }
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {
@@ -26,6 +38,8 @@ private final class FakeHelper: NSObject, HIDHelperProtocol, NSXPCListenerDelega
     }
     func configure(_ data: Data, withReply reply: @escaping (Data) -> Void) {
         lock.lock(); configureCount += 1; lock.unlock()
+        if withholdReply { lock.lock(); heldReplies.append(reply); lock.unlock(); return }
+        if invalidReply { reply(Data()); return }
         reply((try? JSONEncoder().encode(HIDStatus())) ?? Data())
     }
     func stop(withReply reply: @escaping () -> Void) { lock.lock(); stopReplies.append(reply); lock.unlock() }
@@ -79,6 +93,30 @@ private final class FakeHelper: NSObject, HIDHelperProtocol, NSXPCListenerDelega
         client.start(); client.update(activeConfig(), active: true)
         try await eventually { helper.configurations > 0 && client.hasFreshVerifiedStatus }
         #expect(client.hasFreshVerifiedStatus)
+    }
+
+    @Test(arguments: [false, true])
+    func stopACKDoesNotResetConfigureFailures(timeout: Bool) async throws {
+        let helper = FakeHelper(invalidReply: !timeout, withholdReply: timeout); defer { helper.shutdown() }
+        let liveness = FakeLiveness()
+        defer { withExtendedLifetime(liveness) {} }
+        let client = client(helper, liveness)
+        if timeout { client.configureReplyTimeout = 0.4 }
+        client.start()
+        for attempt in 1...3 {
+            client.update(activeConfig(generation: UInt64(attempt)), active: true)
+            try await eventually { helper.stopRequests == 1 }
+            helper.acknowledge()
+            try await eventually { !client.releasePending }
+        }
+        client.update(activeConfig(generation: 4), active: true)
+        #expect(client.status.state.contains("連續失敗"))
+        #expect(helper.configurations == 3)
+        client.clearUnconfirmedRelease()
+        client.update(activeConfig(generation: 5), active: true)
+        try await eventually { helper.configurations == 4 && helper.stopRequests == 1 }
+        helper.acknowledge()
+        try await eventually { !client.releasePending }
     }
 
     @Test func stopAcknowledgementReleasesTheGate() async throws {

@@ -135,13 +135,16 @@ public struct MacBookKeyboardMappingStatus: Equatable, Sendable {
                 next.awaitingNeutral = true
                 next.issue = "請放開所有按鍵後套用 Fn／Ctrl 交換。"; continue
             }
+            let desired = MacBookFnControlMapping.applying(to: current)
+            guard MacBookFnControlMapping.valid(current), MacBookFnControlMapping.valid(desired) else {
+                next.issue = "映射超過上限或格式不符，未修改鍵盤。"; continue
+            }
             let original = current.filter { MacBookFnControlMapping.owns($0.source) }
             // Save ownership before mutation so a crash can be recovered on the next launch.
             journal.originals[key] = original
             guard saveJournal() else {
                 next.issue = "無法保存還原紀錄；未修改鍵盤。"; continue
             }
-            let desired = MacBookFnControlMapping.applying(to: current)
             if backend.write(desired, serviceID: id), verified(id: id, mapping: desired) {
                 next.mappedDevices += 1
             } else {
@@ -219,7 +222,7 @@ public struct MacBookKeyboardMappingStatus: Equatable, Sendable {
             next.awaitingNeutral = true
             next.issue = "請放開所有按鍵後還原 Fn／Ctrl 交換。"; return
         }
-        if restored == current || (backend.write(restored, serviceID: serviceID) && verified(id: serviceID, mapping: restored)) {
+        if restored == current || (MacBookFnControlMapping.valid(restored) && backend.write(restored, serviceID: serviceID) && verified(id: serviceID, mapping: restored)) {
             journal.originals.removeValue(forKey: key)
         } else { next.issue = "鍵盤交換尚未還原；請按重新檢查，或重新開機清除暫存映射。" }
     }

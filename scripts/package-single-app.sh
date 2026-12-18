@@ -10,7 +10,8 @@ bridge_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString'
 bridge_release="${BRIDGE_RELEASE_VERSION:-$bridge_version-preview.1}"
 [[ "$bridge_release" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?$ ]] || exit 1
 bridge_stage="$(/usr/bin/mktemp -d "$task_scratch/Artifacts/.single-app.XXXXXX")"
-trap '/bin/rm -rf "$bridge_stage"' EXIT
+bridge_archive_dir=''
+trap '/bin/rm -rf "$bridge_stage"; if [[ -n "$bridge_archive_dir" ]]; then /bin/rm -rf "$bridge_archive_dir"; fi' EXIT
 bridge_single_app="$bridge_stage/WindowsMacBridge.app"
 /usr/bin/ditto --noextattr --norsrc "$bridge_app" "$bridge_single_app"
 bridge_payload="$bridge_single_app/Contents/Resources/BackendPayload"
@@ -48,11 +49,15 @@ done
 /usr/bin/codesign --verify --deep --strict "$bridge_single_app"
 bridge_output="$task_scratch/Artifacts/SingleApp/WindowsMacBridge-$bridge_release"
 bridge_zip="$bridge_root/build/download/WindowsMacBridge-$bridge_release-app-macos-arm64.zip"
-[[ ! -e "$bridge_output" && ! -e "$bridge_zip" ]] || { echo 'Output exists; use a fresh release version.' >&2; exit 1; }
-/bin/mkdir -p "$bridge_output" "$bridge_root/build/download"
-/bin/mv "$bridge_single_app" "$bridge_output/WindowsMacBridge.app"
-/usr/bin/ditto -c -k --noextattr --norsrc --keepParent "$bridge_output/WindowsMacBridge.app" "$bridge_zip"
+[[ ! -e "$bridge_output" && ! -e "$bridge_zip" && ! -e "$bridge_zip.sha256" ]] || { echo 'Output exists; use a fresh release version.' >&2; exit 1; }
+/bin/mkdir -p "$bridge_root/build/download"
+bridge_archive_dir="$(mktemp -d "$bridge_root/build/download/.single-app.XXXXXX")"
+bridge_staged_zip="$bridge_archive_dir/$(basename "$bridge_zip")"
+/usr/bin/ditto -c -k --noextattr --norsrc --keepParent "$bridge_single_app" "$bridge_staged_zip"
+/usr/bin/unzip -tq "$bridge_staged_zip"
+mkdir "$bridge_stage/ready"
+mv "$bridge_single_app" "$bridge_stage/ready/WindowsMacBridge.app"
+python3 scripts/publish-archive.py "$bridge_staged_zip" "$bridge_zip" "$bridge_stage/ready" "$bridge_output"
 printf '%s\n' "$bridge_output/WindowsMacBridge.app" > build/SINGLE_APP_PATH.txt
 printf '%s\n' "$bridge_zip" > build/SINGLE_APP_RELEASE_PATH.txt
-(cd "$(dirname "$bridge_zip")" && /usr/bin/shasum -a 256 "$(basename "$bridge_zip")") > "$bridge_zip.sha256"
 printf 'Single App: %s\n' "$bridge_zip"

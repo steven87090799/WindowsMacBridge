@@ -18,12 +18,14 @@ enum TextNavigationFocusReader {
         guard AXUIElementCopyAttributeValue(focused, kAXRoleAttribute as CFString, &role) == .success,
               let role = role as? String else { return false }
         guard isTextRole(role) else { return false }
+        var current: CFTypeRef?
         if role == kAXComboBoxRole {
             // A non-editable ARIA combobox is not a text field. Query capability
             // metadata only; never read its value or selected text.
             var editable = DarwinBoolean(false)
-            return AXUIElementIsAttributeSettable(focused, kAXValueAttribute as CFString, &editable) == .success && editable.boolValue
+            guard AXUIElementIsAttributeSettable(focused, kAXValueAttribute as CFString, &editable) == .success, editable.boolValue else { return false }
         }
-        return true
+        return AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &current) == .success &&
+            current.map { CFEqual(focused, $0) } == true
     }
 }

@@ -26,7 +26,7 @@ struct KarabinerFixtureTests {
         }
         return result
     }
-    @Test func compiledRulesMatchOriginalUserFixture() throws {
+    @Test func compiledPrimaryChordsAndOutputsMatch66FixtureRows() throws {
         let url = try #require(Bundle.module.url(forResource: "windows-like-mac-v2", withExtension: "json", subdirectory: "Fixtures"))
         let root = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
         let rules = try #require(root["manipulators"] as? [[String: Any]])
@@ -58,6 +58,21 @@ struct KarabinerFixtureTests {
                 #expect(rule.action == .system(number == 12 ? .openFinder : .activityMonitor))
             }
         }
+        for (index, row) in rules.enumerated() where index >= 10 {
+            let conditions = try #require(row["conditions"] as? [[String: Any]])
+            #expect(conditions.first?["type"] as? String == "device_if")
+            if (60...75).contains(index) {
+                let finder = try #require(conditions.first { $0["type"] as? String == "frontmost_application_if" })
+                let identifiers = try #require(finder["bundle_identifiers"] as? [String])
+                #expect(identifiers.contains { $0.lowercased().contains("finder") })
+            }
+        }
+        let conditions = try #require(rules[62]["conditions"] as? [[String: Any]])
+        #expect(conditions.last?["name"] as? String == "windows_finder_cut_mode")
+        #expect(conditions.last?["value"] as? Int == 1)
+        let paste = try #require(rules[63]["from"] as? [String: Any])
+        #expect(paste["key_code"] as? String == "v")
+        #expect((paste["modifiers"] as? [String: Any])?["optional"] as? [String] == ["caps_lock"])
         let move = try #require((rules[62]["to"] as? [[String: Any]])?.first)
         #expect(move["key_code"] as? String == "v")
         #expect(try modifiers(move["modifiers"] as? [String] ?? []) == [.command, .option])

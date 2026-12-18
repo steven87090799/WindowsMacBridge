@@ -36,8 +36,15 @@ private final class ThumbnailBarrier: @unchecked Sendable {
         manager.applyRuntimePolicy(policy.transition(input), windowsKey: .option, printScreen: .snipping, hardwareFlags: hardwareFlags)
         return (policy, input)
     }
-    private func png() throws -> Data {
-        let bitmap = try #require(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 8, pixelsHigh: 8,
+    @Test func clipboardFailureNeverAttemptsCompensatingOverwrite() {
+        var calls = [String]()
+        let result = ScreenshotClipboard.commit(NSPasteboardItem(), clear: { calls.append("clear") },
+            write: { _ in calls.append("write"); return false })
+        #expect(result == .writeFailed)
+        #expect(calls == ["clear", "write"])
+    }
+    private func png(width: Int = 8) throws -> Data {
+        let bitmap = try #require(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: 8,
             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
             colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
         return try #require(bitmap.representation(using: .png, properties: [:]))
@@ -116,14 +123,20 @@ private final class ThumbnailBarrier: @unchecked Sendable {
         #expect(barrier.hasEntered && board.data(forType: .init("public.png")) == bytes)
         manager.requestCapture(.region); let second = try #require(driver.url)
         #expect(first != second)
-        try bytes.write(to: second); driver.completion?(0, nil)
+        let newer = try png(width: 12)
+        try #require(newer != bytes)
+        try newer.write(to: second); driver.completion?(0, nil)
+        for _ in 0..<500 where board.data(forType: .init("public.png")) != newer {
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        #expect(board.data(forType: .init("public.png")) == newer)
         barrier.release.signal(); barrier.release.signal()
         for _ in 0..<500 where previews.isEmpty || FileManager.default.fileExists(atPath: first.path) {
             try await Task.sleep(for: .milliseconds(2))
         }
         #expect(previews == [second])
         #expect(!FileManager.default.fileExists(atPath: first.path))
-        #expect(board.data(forType: .init("public.png")) == bytes)
+        #expect(board.data(forType: .init("public.png")) == newer)
     }
 
     @Test func savedFullScreenOriginalSurvivesDeclinedPreview() async throws {
@@ -164,6 +177,35 @@ private final class ThumbnailBarrier: @unchecked Sendable {
         #expect(!manager.status.isBusy)
         #expect((board.changeCount == before) == revoked)
         #expect(FileManager.default.fileExists(atPath: url.path))
+    }
+
+    @Test(arguments: [InputBackend.eventTap, .deviceHID])
+    func oneListenerPairsBothChordsAcrossExcludedForeground(backend: InputBackend) throws {
+        var policy = RuntimePolicyCoordinator(), input = RuntimePolicyInput()
+        input.backend = backend
+        input.screenshotEnabled = true
+        input.shortcutEnabled = true
+        let listener = ScreenshotKeyListener()
+        func apply(_ mode: ApplicationMode) {
+            input.foreground = .init(processID: 42, mode: mode)
+            let snapshot = policy.transition(input)
+            listener.update(policy: snapshot, enabled: snapshot.permitsScreenshots,
+                            shortcut: .init(), routing: .init(), preferences: [], neutral: false) { _ in }
+        }
+        for key: UInt16 in [1, 21] {
+            let event = try #require(CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: true))
+            event.setIntegerValueField(.eventSourceUnixProcessID, value: 0)
+            event.setIntegerValueField(.eventSourceStateID, value: 1)
+            event.setIntegerValueField(.eventTargetUnixProcessID, value: 42)
+            event.flags = key == 1 ? [.maskShift, .maskAlternate] : [.maskShift, .maskCommand]
+            apply(.macOS)
+            #expect(!listener.consume(.keyDown, event: event, secureInput: true))
+            #expect(listener.consume(.keyDown, event: event, secureInput: false))
+            apply(.remoteWindows)
+            #expect(listener.consume(.keyUp, event: event, secureInput: false))
+            #expect(listener.empty)
+            #expect(!listener.consume(.keyDown, event: event, secureInput: false))
+        }
     }
 
     @Test func syntheticNeutralCannotReleaseAHeldLocalScreenshotModifier() throws {

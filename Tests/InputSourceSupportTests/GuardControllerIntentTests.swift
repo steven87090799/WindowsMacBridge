@@ -36,6 +36,7 @@ private final class TestInputSources: InputSourceProviding {
         let sources = self.sources
         controller = GuardController(inputSources: sources,
             selectionStore: GuardSelectionStore(defaults: defaults), isEnabled: enabled,
+            preferences: defaults, metrics: DiagnosticMetrics(defaults: defaults), log: { _ in },
             secureInputEnabled: { sources.secure },
             secureRecoveryDelays: secureRecoveryDelays ?? GuardController.Configuration.secureInputPollDelaysSeconds.map(Double.init))
         // No native selection is permitted; every read/select uses test metadata.
@@ -59,6 +60,18 @@ private final class TestInputSources: InputSourceProviding {
 }
 
 @MainActor @Suite(.serialized) struct GuardControllerIntentTests {
+    @Test func discoveryBeforeNotificationCompletesExactlyOnce() {
+        let fixture = GuardFixture(); defer { fixture.close() }
+        fixture.start()
+        fixture.sources.current = "test.ABC"
+        fixture.controller.request(.vChewing)
+        #expect(fixture.controller.selectionInProgress)
+        fixture.controller.refreshAndReconcile(reason: "fixture", forceDiscovery: true)
+        #expect(!fixture.controller.selectionInProgress)
+        fixture.controller.handleSelectedSourceChange()
+        #expect(fixture.controller.metrics.vChewingRestoreCount == 1)
+    }
+
     @Test func greenSelectionIndicatorRequiresActualDesiredSourceAndActiveGuard() {
         let fixture = GuardFixture(); defer { fixture.close() }
         fixture.start()
@@ -124,7 +137,8 @@ private final class TestInputSources: InputSourceProviding {
         try await fixture.waitForSelections(2)
         #expect(fixture.sources.selections == ["test.ABC", "test.ABC"])
         let relaunched = GuardController(inputSources: fixture.sources,
-            selectionStore: GuardSelectionStore(defaults: fixture.defaults), isEnabled: true)
+            selectionStore: GuardSelectionStore(defaults: fixture.defaults), isEnabled: true,
+            preferences: fixture.defaults, metrics: DiagnosticMetrics(defaults: fixture.defaults), log: { _ in })
         #expect(relaunched.desired == .abc)
     }
 

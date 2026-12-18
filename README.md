@@ -51,7 +51,7 @@ WindowsMacBridge brings Windows-style shortcuts, Finder actions and screenshot c
 | --- | --- |
 | 複製、貼上與常用快捷鍵 | Ctrl+C／X／V／A、儲存、復原、文字導覽、分頁。Terminal 的 **Ctrl+C 一律複製，Ctrl+Shift+C 中斷命令**。 |
 | Win 與 Alt | Mac 的 **Option ⌥ 對應 Win，Command ⌘ 對應 Alt**。Option+E 開 Finder、Option+L 鎖定，Command+Tab 切 App、Command+F4 關目前視窗。外接鍵盤以實際送入的修飾鍵為準。 |
-| Finder | Ctrl+X 再 Ctrl+V 移動、F2 改名、Delete 移到垃圾桶。Shift+Delete 經 Finder 確認。本機檔案焦點無法確認時，剪下移動規則不猜測要移哪個項目。 |
+| Finder | Ctrl+X 再 Ctrl+V 移動、F2 改名、Delete 移到垃圾桶。Shift+Delete 經 Finder 確認。移動前須核對選取的檔案網址和剪貼簿項目。無法核對或超過 128 項時只做一般貼上。 |
 | 滑鼠（build 68 起） | Ctrl＋左鍵多選。Finder Ctrl＋拖曳複製、Ctrl＋Shift＋拖曳建立替身。 |
 | 截圖 | Shift+Option+S、PrintScreen 或啟用時的 ⌘⇧3／4。完成後直接複製 PNG，點縮圖開啟 App 內的圖片預覽。Option+PrintScreen 另存到桌面；⌘⇧5 可使用系統標記與分享。OCR 目前停用。 |
 | MacBook 鍵盤 | 勾選 MacBook 鍵盤模式後使用一般模式，開啟 Finder 檔案操作加強，並交換該台 MacBook 內建的 Fn／左 Ctrl。診斷預設關閉。 |

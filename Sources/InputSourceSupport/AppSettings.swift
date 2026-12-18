@@ -38,7 +38,8 @@ enum AppSettings {
         GuardPauseDuration(rawValue: defaults.string(forKey: pauseDurationKey) ?? "") ?? .fifteenMinutes
     }
 
-    static var detectionPause: GuardDetectionPause {
+    static var detectionPause: GuardDetectionPause { detectionPause(in: defaults) }
+    static func detectionPause(in defaults: UserDefaults) -> GuardDetectionPause {
         GuardDetectionPause(until: defaults.object(forKey: pauseUntilKey) as? Date,
                             indefinite: defaults.bool(forKey: pauseIndefiniteKey))
     }
@@ -47,7 +48,7 @@ enum AppSettings {
         defaults.set(value.rawValue, forKey: pauseDurationKey)
     }
 
-    static func setDetectionPause(_ value: GuardDetectionPause) {
+    static func setDetectionPause(_ value: GuardDetectionPause, in defaults: UserDefaults = .standard) {
         if let until = value.until { defaults.set(until, forKey: pauseUntilKey) }
         else { defaults.removeObject(forKey: pauseUntilKey) }
         defaults.set(value.indefinite, forKey: pauseIndefiniteKey)

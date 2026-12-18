@@ -2,6 +2,7 @@ import Foundation
 import CoreServices
 import Darwin
 import BridgeCore
+@testable import BridgePlatform
 
 /// The handle is transferred to the main queue only for final cleanup.
 private struct NativeScreenshotStream: @unchecked Sendable {

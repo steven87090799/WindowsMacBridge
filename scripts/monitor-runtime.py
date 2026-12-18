@@ -106,10 +106,12 @@ def main() -> None:
     parser.add_argument("--footprint-every", type=int, default=5)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--phase", default="unspecified", help="Label interaction, idle or another measured phase")
+    parser.add_argument("--include-helpers", action="store_true", help="Observe installed helper binaries separately")
+    parser.add_argument("--include-window-server", action="store_true", help="Whole-session WindowServer, not app attribution")
     parser.add_argument("--include-finder", action="store_true")
     parser.add_argument("--include-system", action="store_true", help="System totals only when footprint is sampled")
     args = parser.parse_args()
-    if not 1 <= args.interval_seconds <= 3_600 or not 1 <= args.duration_seconds <= 86_400:
+    if not 1 <= args.interval_seconds <= 3_600 or not 1 <= args.duration_seconds <= 259_200:
         parser.error("duration or interval outside bounded range")
     if not 1 <= args.footprint_every <= 1_000:
         parser.error("footprint frequency outside bounded range")
@@ -119,50 +121,65 @@ def main() -> None:
     start = time.monotonic()
     deadline = start + args.duration_seconds
     previous: dict[str, tuple[int, float, float]] = {}
-    identities: dict[int, tuple[str, str, str]] = {}
+    identities: dict[str, tuple[str, str, str]] = {}
     with os.fdopen(fd, "w", newline="") as file:
         writer = csv.writer(file)
         writer.writerow(["utc", "elapsed_s", "status", "pid", "cpu_time_s",
                          "rss_kib", "state", "physical_footprint", "role", "phase",
                          "installed_version", "installed_build", "installed_git_revision", "interval_cpu_percent",
-                         "system_cpu_busy_percent", "system_swap_used_mib", "system_compressed_mib"])
+                         "system_cpu_busy_percent", "system_swap_used_mib", "system_compressed_mib",
+                         "process_started_local", "sampler_elapsed_ms", "sampler_cpu_s"])
         count = 0
         while True:
             now = time.monotonic()
             measure_footprint = count % args.footprint_every == 0 or now >= deadline
             system = system_sample() if args.include_system and measure_footprint else ("", "", "")
             roles = [("main", APP_PATH, None)]
+            extras = {}
             if args.include_finder:
+                extras["finder-extension"] = FINDER_PATH
+            if args.include_helpers:
+                extras["hid-helper"] = "/Library/Application Support/WindowsMacBridge/WindowsMacBridge.app/Contents/MacOS/WindowsMacBridge"
+                extras["recovery"] = APP_PATH.rsplit("/", 2)[0] + "/Helpers/WindowsMacBridgeRecovery"
+                extras["ocr"] = APP_PATH.rsplit("/", 2)[0] + "/Helpers/WindowsMacBridgeTextWorker"
+            if args.include_window_server:
+                extras["window-server"] = "/System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer"
+            for role, path in extras.items():
                 try:
-                    finder_pids = app_pids(FINDER_PATH)
+                    pids = app_pids(path)
                 except (OSError, ValueError, subprocess.TimeoutExpired):
-                    finder_pids = []
-                roles += [("finder-extension", FINDER_PATH, pid) for pid in finder_pids or [None]]
+                    pids = []
+                roles += [(role, path, pid) for pid in pids or [None]]
             active_keys: set[str] = set()
-            active_pids: set[int] = set()
             for role, executable, process_id in roles:
                 row = sample(time.monotonic() - start, measure_footprint, executable, process_id)
+                launched = ""
                 identity = ("", "", "")
                 cpu_percent: str | float = ""
                 if row[2] == "running":
                     pid, elapsed, cpu = int(row[3]), float(row[1]), float(row[4])
-                    key = f"{role}:{pid}"
+                    try:
+                        launched = command("ps", "-p", str(pid), "-o", "lstart=").stdout.strip()
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+                    key = f"{role}:{pid}:{launched}"
                     active_keys.add(key)
-                    active_pids.add(pid)
-                    if pid not in identities:
+                    if key not in identities and role in ("main", "finder-extension", "recovery", "ocr"):
                         try:
                             with open("/Applications/WindowsMacBridge.app/Contents/Info.plist", "rb") as info:
                                 metadata = plistlib.load(info)
-                            identities[pid] = tuple(str(metadata.get(key, "")) for key in
+                            identities[key] = tuple(str(metadata.get(key, "")) for key in
                                                     ("CFBundleShortVersionString", "CFBundleVersion", "WMBGitRevision"))
                         except (OSError, ValueError, plistlib.InvalidFileException):
-                            identities[pid] = identity
-                    identity = identities[pid]
-                    cpu_percent = interval_cpu(previous.get(key), pid, elapsed, cpu)
-                    previous[key] = (pid, elapsed, cpu)
-                writer.writerow(row + [role, args.phase, *identity, cpu_percent, *system])
+                            identities[key] = identity
+                    identity = identities.get(key, identity)
+                    if launched:
+                        cpu_percent = interval_cpu(previous.get(key), pid, elapsed, cpu)
+                        previous[key] = (pid, elapsed, cpu)
+                writer.writerow(row + [role, args.phase, *identity, cpu_percent, *system, launched,
+                                       round((time.monotonic() - now) * 1000, 2), round(time.process_time(), 4)])
             previous = {key: value for key, value in previous.items() if key in active_keys}
-            identities = {pid: value for pid, value in identities.items() if pid in active_pids}
+            identities = {key: value for key, value in identities.items() if key in active_keys}
             file.flush()
             count += 1
             if now >= deadline:

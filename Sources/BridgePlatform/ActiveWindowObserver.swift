@@ -54,7 +54,13 @@ struct FocusedWindowTarget: @unchecked Sendable {
         registration?.stop()
         registration = nil
         invalidateTarget()
-        refresh()
+        // Cancel the old authority immediately, coalesce transient foreground switches.
+        guard processID > 0 else { return }
+        let expected = revision
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.revision == expected else { return }
+            self.refresh()
+        }
     }
 
     private func invalidateTarget() {

@@ -495,6 +495,7 @@ class InstallBackendTests(unittest.TestCase):
         allocation = '/usr/bin/mktemp -d "$bridge_stage/restore.XXXXXX"'
         self.assertIn(allocation, original)
         script.write_text(original.replace(allocation, '/usr/bin/false'))
+        (root/'commands.log').write_text('')
         env = dict(os.environ, WMB_TEST_ROOT=str(root), WMB_DRIVER_SHA=DRIVER_SHA,
                    WMB_RECEIPT='query_error', WMB_FAIL='', WMB_APP_PROTECTED='1')
         retry = subprocess.run(['/bin/bash',str(script),str(root/'payload')],
@@ -504,7 +505,8 @@ class InstallBackendTests(unittest.TestCase):
         self.assertEqual((snapshot/'previous/WindowsMacBridge.app/identity').read_text(), 'old-app')
         self.assertTrue((helper/'.install-recovery').exists())
         commands = [json.loads(row) for row in (root/'commands.log').read_text().splitlines()]
-        self.assertFalse(any(row[0] == 'ditto' and row[-1] == '/WindowsMacBridge.app' for row in commands))
+        self.assertTrue(commands)
+        self.assertFalse(any(row[0] == 'ditto' and Path(row[-1]).resolve() == app.resolve() for row in commands))
 
     def test_compatible_shared_daemon_is_not_restarted_on_success_or_rollback(self):
         for failure in ['', 'bootstrap_helper']:
@@ -651,7 +653,11 @@ class InstallBackendTests(unittest.TestCase):
         # without touching the foreign directory.
         self.assertNotEqual(result.returncode, 0)
         self.assertTrue(app.is_dir())
-        self.assertFalse((app/'identity').exists() and (app/'identity').read_text() == 'new-app')
+        self.assertFalse(app.is_symlink())
+        self.assertEqual(list(app.iterdir()), [])
+        snapshot = Path((helper/'.install-recovery').read_text().splitlines()[1])
+        self.assertEqual((snapshot/'previous/WindowsMacBridge.app/identity').read_text(), 'old-app')
+        self.assertEqual((snapshot/'retired-application.app/identity').read_text(), 'old-app')
 
     def test_rollback_never_moves_a_foreign_object_that_replaced_the_published_app(self):
         root, app, helper, daemons, result = self.run_install(fail='bootstrap_helper', publish_race='foreign_after_publish')
