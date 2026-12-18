@@ -1,6 +1,8 @@
 import hashlib
 import importlib.util
 import json
+import shutil
+import subprocess
 from pathlib import Path
 import tempfile
 import unittest
@@ -52,8 +54,11 @@ class ReleaseIntegrityTests(unittest.TestCase):
             final = Path(root) / archive.name
             publisher.publish(archive, final)
             self.assertEqual(final.read_bytes(), b"fixture")
-            self.assertEqual(final.with_suffix(".dmg.sha256").read_text().split()[0],
-                             hashlib.sha256(b"fixture").hexdigest())
+            self.assertEqual(final.with_suffix(".dmg.sha256").read_text(),
+                             hashlib.sha256(b"fixture").hexdigest() + "  result.dmg\n")
+            if shutil.which("shasum"):
+                subprocess.run(["shasum", "-a", "256", "-c", "result.dmg.sha256"],
+                               cwd=root, check=True, capture_output=True, timeout=5)
             second = stage / "second.dmg"
             second.write_bytes(b"new")
             with self.assertRaises(FileExistsError):

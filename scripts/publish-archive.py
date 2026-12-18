@@ -13,7 +13,7 @@ def publish(staged, final, ready=None, output=None):
     checksum = staged.with_name(staged.name + ".sha256")
     target = final.with_name(final.name + ".sha256")
     with checksum.open("x") as stream:
-        print(digest.hexdigest(), " ", final.name, sep="", file=stream)
+        print(f"{digest.hexdigest()}  {final.name}", file=stream)
     if os.path.lexists(final) or (output and os.path.lexists(output)):
         raise FileExistsError(final)
     os.link(checksum, target)
