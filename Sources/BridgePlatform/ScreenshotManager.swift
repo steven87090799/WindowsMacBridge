@@ -5,10 +5,6 @@ import Foundation
 import ImageIO
 import BridgeCore
 
-private struct TapResult: @unchecked Sendable {
-    let event: Unmanaged<CGEvent>?
-}
-
 public enum ScreenshotClipboardResult: Equatable, Sendable {
     case success, unreadableImage, writeFailed
 }
@@ -131,6 +127,11 @@ public enum ScreenshotImagePreparation {
 }
 
 @MainActor public enum ScreenshotClipboard {
+    // NSPasteboard has no compare-and-swap. Never restore a stale clipboard over a newer writer.
+    static func commit(_ item: NSPasteboardItem, clear: () -> Void, write: (NSPasteboardItem) -> Bool) -> ScreenshotClipboardResult {
+        clear()
+        return write(item) ? .success : .writeFailed
+    }
     public static func copyImage(at url: URL, to pasteboard: NSPasteboard) -> ScreenshotClipboardResult {
         guard let payload = ScreenshotImagePreparation.prepare(at: url) else { return .unreadableImage }
         return write(payload, to: pasteboard)
@@ -138,16 +139,14 @@ public enum ScreenshotImagePreparation {
     public static func write(_ payload: ScreenshotImagePayload, to pasteboard: NSPasteboard) -> ScreenshotClipboardResult {
         let item = NSPasteboardItem()
         guard item.setData(payload.png, forType: NSPasteboard.PasteboardType("public.png")) else { return .writeFailed }
-        pasteboard.clearContents()
-        return pasteboard.writeObjects([item]) ? .success : .writeFailed
+        return commit(item, clear: { pasteboard.clearContents() }, write: { pasteboard.writeObjects([$0]) })
     }
     public static func writeText(_ text: String, to pasteboard: NSPasteboard) -> ScreenshotClipboardResult {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               text.utf8.count <= ScreenshotTextBudget.maximumUTF8Bytes else { return .unreadableImage }
         let item = NSPasteboardItem()
         guard item.setString(text, forType: .string) else { return .writeFailed }
-        pasteboard.clearContents()
-        return pasteboard.writeObjects([item]) ? .success : .writeFailed
+        return commit(item, clear: { pasteboard.clearContents() }, write: { pasteboard.writeObjects([$0]) })
     }
 }
 
@@ -161,37 +160,31 @@ public struct ScreenshotStatus: Equatable, Sendable {
     public init() {}
 }
 
-/// Main-run-loop event tap for the one screenshot shortcut. File and pasteboard
+/// The dedicated input loop sends only screenshot intents to this actor. File and pasteboard
 /// work runs after the callback; no screen contents or ordinary keys are logged.
 @MainActor public final class ScreenshotManager {
     public var onChange: ((ScreenshotStatus) -> Void)?
-    public var onPeriodicCheck: (() -> Void)?
     /// Returning true transfers ownership of a temporary capture to the presenter.
     public var onPreviewReady: ((ScreenshotPreview) -> Bool)?
     public var onDismissPreview: (() -> Void)?
     public private(set) var status = ScreenshotStatus()
     public var logPath: String { logURL.path }
 
-    private let defaults: UserDefaults
     private let fileManager: FileManager
     private let logURL: URL
     private let logger: BoundedDiagnosticLogger
-    private let lastCheckKey = "screenshot.lastCheck.v1"
     private var enabled = false
     private var captureAllowed = false
     private var accessibilityTrusted = false
     private var shortcut = ScreenshotShortcut()
-    private var tap: CFMachPort?
-    private var source: CFRunLoopSource?
     private var nativeTap: CFMachPort?
-    private var nativeSource: CFRunLoopSource?
-    private var nativeRecovery = RecoveryPolicy()
-    private var nativeTapGeneration: UInt64 = 0
-    private var nativeRecoveryQueued: UInt64?
+    isolated deinit {
+        listener.stop()
+        if let nativeTap { CFMachPortInvalidate(nativeTap) }
+    }
+    private var listener = ScreenshotKeyListener()
     private var capture = ScreenshotCaptureLifecycle()
     private var recovery = RecoveryPolicy()
-    private var tapGeneration: UInt64 = 0
-    private var recoveryQueued: UInt64?
     private var runtimePolicy: RuntimePolicySnapshot?
     private var policyEpoch: UInt64 = 0
     private var activeJob: (any ScreenshotCaptureJob)?
@@ -207,13 +200,12 @@ public struct ScreenshotStatus: Equatable, Sendable {
     private let driver: any ScreenshotCaptureDriving
     private let validatesNativeContext: Bool
     private var permissionRequested = false
-    private var nativeHeld = NativeScreenshotPresses()
     private let captureDirectoryOverride: URL?
     private let authorization: @MainActor () -> Bool
     private let clipboard: NSPasteboard
-    private var awaitingNeutral = false
     private var jobTimer: DispatchSourceTimer?
     private var processing: Task<Result<ScreenshotProcessedOutput, ScreenshotFailure>, Never>?
+    private let thumbnails = ScreenshotThumbnailQueue()
     private var previewPreparation: Task<Data?, Never>?
     private var previewGeneration: UInt64 = 0
     private let prepareThumbnail: @Sendable (Data) -> Data?
@@ -237,7 +229,6 @@ public struct ScreenshotStatus: Equatable, Sendable {
                 prepareThumbnail: @escaping @Sendable (Data) -> Data? = ScreenshotPreviewPreparation.thumbnail) {
         // Initialize the shared marker outside the native event callback.
         _ = EventRewriter.generatedEventMarker
-        self.defaults = defaults
         self.fileManager = fileManager
         self.driver = driver ?? NativeScreenshotCaptureDriver()
         self.clipboard = clipboard
@@ -255,7 +246,6 @@ public struct ScreenshotStatus: Equatable, Sendable {
     }
 
     public func start(enabled: Bool) {
-        removeAbandonedTemporaryCaptures()
         self.enabled = enabled
         capture.configure(enabled: enabled, epoch: policyEpoch)
         guard enabled else { return }
@@ -265,12 +255,14 @@ public struct ScreenshotStatus: Equatable, Sendable {
 
     public func setEnabled(_ value: Bool) {
         guard enabled != value else { return }
+        defer { syncListener() }
         enabled = value
         capture.configure(enabled: value, epoch: policyEpoch)
         recovery.reset()
-        nativeRecovery.reset()
         if value {
-            verifyAndRepair(reason: "功能啟用")
+            if nativeTap.map({ CGEvent.tapIsEnabled(tap: $0) }) != true {
+                verifyAndRepair(reason: "功能啟用")
+            } else { setStatus(issue: nil, result: "截圖快捷鍵已就緒") }
 
         } else {
             dismissPreview()
@@ -278,11 +270,10 @@ public struct ScreenshotStatus: Equatable, Sendable {
             pendingNative = nil
             activeJob?.cancel(.policyCancelled)
             processing?.cancel(); jobTimer?.cancel(); jobTimer = nil
-            destroyTap()
-            destroyNativeTap(keepReleases: true)
+            if !keepListener { destroyNativeTap(keepReleases: true) }
             shortcut.reset()
             setStatus(issue: nil, result: "已關閉；macOS 原始快捷鍵直接通過")
-            log("功能關閉，事件攔截已移除")
+            log(keepListener ? "目前 App 不套用截圖快捷鍵" : "停止接收新截圖快捷鍵")
         }
     }
 
@@ -316,18 +307,45 @@ public struct ScreenshotStatus: Equatable, Sendable {
         captureAllowed = policy.permitsScreenshots
         shortcut.windowsKeyModifier = windowsKey; shortcut.printScreenBehavior = printScreen
         setEnabled(policy.permitsScreenshots)
-        if enabled && policy.input.backend == .eventTap && tap == nil { performVerification(reason: "執行政策變更") }
-        awaitingNeutral = !InputEngine.modifiers(hardwareFlags()).isEmpty
-        if policy.input.backend == .deviceHID { destroyTap() }
-
+        syncListener(neutral: !InputEngine.modifiers(hardwareFlags()).isEmpty)
+        if !enabled && !keepListener { destroyNativeTap(keepReleases: true) }
     }
 
-    /// HID dispatches the physical shortcut through versioned IPC, so its virtual reports
-    /// can never be mistaken for an uncaptured keyboard's Alt+Shift+S by a second tap.
+    // An excluded foreground app gates new presses without churning a verified port.
+    private var keepListener: Bool {
+        guard let policy = runtimePolicy else { return false }
+        return policy.permitsInput && policy.input.screenshotEnabled && !policy.input.nativeRestorePending
+    }
+
+    private func syncListener(neutral: Bool? = nil) {
+        listener.update(policy: runtimePolicy, enabled: enabled && captureAllowed,
+                        shortcut: shortcut, routing: inputRouting, preferences: physicalPreferences,
+                        neutral: neutral) { [weak self, weak worker = listener] message in
+            DispatchQueue.main.async { [weak self, weak worker] in
+                guard let self, self.listener === worker else { return }
+                switch message {
+                case let .capture(kind, source, epoch):
+                    guard self.policyEpoch == epoch else { return }
+                    self.requestCapture(kind, source: source)
+                case .escape(let epoch):
+                    if self.policyEpoch == epoch && self.jobKind == .region { self.activeJob?.noteUserCancellation() }
+                case .released:
+                    if !self.enabled && !self.keepListener { self.destroyNativeTap(keepReleases: true) }
+                case .disabled:
+                    self.destroyNativeTap()
+                    guard self.enabled else { return }
+                    if self.recovery.mayRetry(at: ProcessInfo.processInfo.systemUptime) {
+                        self.performVerification(reason: "截圖事件攔截停用")
+                    } else { self.setStatus(issue: "截圖攔截反覆停用，請重新檢查。", result: "自動恢復已暫停") }
+                }
+            }
+        }
+    }
+
     public func applyInputRouting(_ routing: InputRoutingSnapshot) {
         inputRouting = routing
-        nativeHeld.discardRevokedSources()
-        if !enabled && nativeTap != nil && nativeHeld.isEmpty { destroyNativeTap() }
+        syncListener()
+        if !enabled && !keepListener && listener.empty { destroyNativeTap() }
         if pendingNative?.source?.isCurrent == false { pendingNative = nil }
         if sourceJob?.validForAsyncWork == false {
             dismissPreview()
@@ -338,6 +356,7 @@ public struct ScreenshotStatus: Equatable, Sendable {
     public func applyPhysicalPreferences(_ preferences: [DeviceInputPreference]) {
         guard physicalPreferences != preferences else { return }
         physicalPreferences = Array(preferences.prefix(16))
+        syncListener()
         // No physical device ID exists at this stage. Conservatively cancel local work;
         // a classified remote job has its own validity token and remains independent.
         if sourceJob == nil && (activeJob != nil || processing != nil) {
@@ -369,7 +388,6 @@ public struct ScreenshotStatus: Equatable, Sendable {
     public func stop() {
         dismissPreview()
         pendingNative = nil
-        destroyTap()
         destroyNativeTap()
         shortcut.reset()
         enabled = false
@@ -383,22 +401,50 @@ public struct ScreenshotStatus: Equatable, Sendable {
         if let destination = activeDestination, isTemporary(destination) { try? fileManager.removeItem(at: destination) }
         activeDestination = nil
     }
-    private func isTemporary(_ url: URL) -> Bool {
-        url.deletingLastPathComponent().standardizedFileURL == fileManager.temporaryDirectory.standardizedFileURL
+    private var privateDirectory: URL {
+        fileManager.temporaryDirectory.appendingPathComponent("local.WindowsMacBridge.Captures", isDirectory: true)
     }
-    /// A crash can still leave a private capture behind. Only this App's own
-    /// temporary capture names are removed; Desktop saves are never touched.
-    private func removeAbandonedTemporaryCaptures() {
-        guard validatesNativeContext, captureDirectoryOverride == nil,
-              let names = try? fileManager.contentsOfDirectory(atPath: fileManager.temporaryDirectory.path) else { return }
-        for name in names.prefix(4096) where name.hasPrefix(Self.temporaryCapturePrefix) && name.hasSuffix(".png") {
-            try? fileManager.removeItem(at: fileManager.temporaryDirectory.appendingPathComponent(name))
+    private func isTemporary(_ url: URL) -> Bool {
+        let folder = captureDirectoryOverride == nil ? privateDirectory : fileManager.temporaryDirectory
+        return url.deletingLastPathComponent().standardizedFileURL == folder.standardizedFileURL
+    }
+
+    private var cleanupStarted = false
+    private func prepareDirectory() -> Bool {
+        if captureDirectoryOverride != nil { return true }
+        let directory = privateDirectory
+        do {
+            try fileManager.createDirectory(at: directory, withIntermediateDirectories: true,
+                                            attributes: [.posixPermissions: 0o700])
+            let attrs = try fileManager.attributesOfItem(atPath: directory.path)
+            guard attrs[.type] as? FileAttributeType == .typeDirectory,
+                  (attrs[.ownerAccountID] as? NSNumber)?.uint32Value == getuid(),
+                  (attrs[.posixPermissions] as? NSNumber)?.intValue == 0o700 else { return false }
+        } catch { return false }
+        if validatesNativeContext && !cleanupStarted {
+            cleanupStarted = true
+            let prefix = Self.temporaryCapturePrefix
+            let cutoff = Date().addingTimeInterval(-86400)
+            DispatchQueue.global(qos: .utility).async {
+                let manager = FileManager.default
+                guard let files = manager.enumerator(at: directory, includingPropertiesForKeys: nil,
+                                                     options: [.skipsSubdirectoryDescendants]) else { return }
+                for case let url as URL in files {
+                    autoreleasepool {
+                        guard url.lastPathComponent.hasPrefix(prefix), url.pathExtension == "png",
+                              let attrs = try? manager.attributesOfItem(atPath: url.path),
+                              attrs[.type] as? FileAttributeType == .typeRegular,
+                              let created = attrs[.creationDate] as? Date, created < cutoff else { return }
+                        try? manager.removeItem(at: url)
+                    }
+                }
+            }
         }
+        return true
     }
 
     public func verifyAndRepair(reason: String) {
         recovery.reset()
-        nativeRecovery.reset()
         performVerification(reason: reason)
     }
 
@@ -407,33 +453,30 @@ public struct ScreenshotStatus: Equatable, Sendable {
         status.lastCheck = Date()
         accessibilityTrusted = AXIsProcessTrusted()
         guard fileManager.isExecutableFile(atPath: "/usr/sbin/screencapture") else {
-            destroyTap()
             destroyNativeTap()
             setStatus(issue: "找不到可執行的 macOS 截圖工具。", result: "檢查失敗")
             log("\(reason)：截圖工具不可執行")
             return
         }
-        guard fileManager.isWritableFile(atPath: captureDirectory(for: .region).path) else {
-            destroyTap()
+        guard prepareDirectory(), fileManager.isWritableFile(atPath: captureDirectory(for: .region).path) else {
             destroyNativeTap()
             setStatus(issue: "截圖儲存位置不可寫。", result: "檢查失敗")
             log("\(reason)：截圖儲存位置不可寫")
             return
         }
         guard accessibilityTrusted else {
-            destroyTap()
             destroyNativeTap()
             setStatus(issue: "截圖攔截需要輔助使用權限；授權後重新開啟 App 或開關。", result: "檢查失敗")
             log("\(reason)：輔助使用權限不可用")
             return
         }
         if validatesNativeContext && !CGPreflightPostEventAccess() {
-            destroyTap(); destroyNativeTap()
+            destroyNativeTap()
             setStatus(issue: "截圖快捷鍵需要輔助功能授權。", result: "截圖快捷鍵尚未就緒")
             return
         }
         if validatesNativeContext && !CGPreflightListenEventAccess() {
-            destroyTap(); destroyNativeTap()
+            destroyNativeTap()
             setStatus(issue: "截圖快捷鍵需要輸入監控授權。", result: "截圖快捷鍵尚未就緒")
             return
         }
@@ -441,24 +484,10 @@ public struct ScreenshotStatus: Equatable, Sendable {
             if let nativeTap, !CFMachPortIsValid(nativeTap) || !CGEvent.tapIsEnabled(tap: nativeTap) { destroyNativeTap() }
             createNativeTapIfNeeded()
         }
-        if let tap, (!CFMachPortIsValid(tap) || !CGEvent.tapIsEnabled(tap: tap)) {
-            destroyTap()
-            log("\(reason)：事件攔截已停用，重新建立")
-        }
-        if runtimePolicy?.input.backend == .deviceHID {
-            destroyTap()
-            let ready = nativeTap.map { CGEvent.tapIsEnabled(tap: $0) } ?? false
-            setStatus(issue: ready ? nil : "原生截圖快捷鍵尚未取得完整鍵盤事件，請重新檢查權限。",
-                      result: ready ? "Win+Shift+S 使用 macOS 原生框選並複製" : "截圖快捷鍵尚未就緒")
-            return
-        }
-        if tap == nil { createTap() }
-        if let tap, CGEvent.tapIsEnabled(tap: tap), KeyboardEventTapCoverage.currentProcessIsVerified(tap: tap),
-           nativeTap.map({ CGEvent.tapIsEnabled(tap: $0) }) == true {
+        if let nativeTap, CGEvent.tapIsEnabled(tap: nativeTap) {
             setStatus(issue: nil, result: "Win+Shift+S 使用 macOS 原生框選並自動複製")
             log("\(reason)：截圖事件攔截已就緒")
         } else {
-            destroyTap()
             setStatus(issue: "未取得完整鍵盤事件；請確認輔助功能，授權後重新啟動 App。", result: "Windows 截圖快捷鍵尚未就緒")
             log("\(reason)：截圖 Event Tap 未取得完整鍵盤事件")
         }
@@ -475,200 +504,44 @@ public struct ScreenshotStatus: Equatable, Sendable {
         log("已修復：\(message)")
     }
 
-    private func createTap() {
-        let mask = (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.keyUp.rawValue) | (1 << CGEventType.flagsChanged.rawValue)
-        let callback: CGEventTapCallBack = { _, type, event, userInfo in
-            guard let userInfo else { return Unmanaged.passUnretained(event) }
-            let manager = Unmanaged<ScreenshotManager>.fromOpaque(userInfo).takeUnretainedValue()
-            return MainActor.assumeIsolated { TapResult(event: manager.handle(type, event: event)) }.event
-        }
-        // Before the Windows translation tap (.tailAppendEventTap), independently
-        // of startup, toggle and recovery order. No privileged HID event tap.
-        guard let newTap = CGEvent.tapCreate(tap: .cgAnnotatedSessionEventTap, place: .headInsertEventTap,
-                                            options: .defaultTap, eventsOfInterest: CGEventMask(mask),
-                                            callback: callback, userInfo: Unmanaged.passUnretained(self).toOpaque()),
-              let newSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, newTap, 0) else { return }
-        tapGeneration &+= 1
-        tap = newTap; source = newSource
-        CFRunLoopAddSource(CFRunLoopGetMain(), newSource, .commonModes)
-        CGEvent.tapEnable(tap: newTap, enable: true)
-        status.tapActive = CGEvent.tapIsEnabled(tap: newTap)
-    }
-
     private func createNativeTapIfNeeded() {
         guard nativeTap == nil else { return }
+        let worker = listener
         let callback: CGEventTapCallBack = { _, type, event, info in
             guard let info else { return Unmanaged.passUnretained(event) }
-            let manager = Unmanaged<ScreenshotManager>.fromOpaque(info).takeUnretainedValue()
-            return MainActor.assumeIsolated { TapResult(event: manager.handleNativeShortcut(type, event: event)) }.event
+            let worker = Unmanaged<ScreenshotKeyListener>.fromOpaque(info).takeUnretainedValue()
+            return worker.consume(type, event: event) ? nil : Unmanaged.passUnretained(event)
         }
-        guard let tap = CGEvent.tapCreate(tap: .cgAnnotatedSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
-                eventsOfInterest: KeyboardEventTapCoverage.requiredEvents, callback: callback,
-                userInfo: Unmanaged.passUnretained(self).toOpaque()),
-              let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else { return }
-        nativeTap = tap; nativeSource = source
-        nativeTapGeneration &+= 1
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        CGEvent.tapEnable(tap: tap, enable: true)
-        if !KeyboardEventTapCoverage.currentProcessIsVerified(tap: tap) { destroyNativeTap() }
+        guard let port = CGEvent.tapCreate(tap: .cgAnnotatedSessionEventTap, place: .headInsertEventTap,
+                options: .defaultTap, eventsOfInterest: KeyboardEventTapCoverage.requiredEvents, callback: callback,
+                userInfo: Unmanaged.passUnretained(worker).toOpaque()) else { return }
+        nativeTap = port
+        syncListener()
+        guard worker.start(port) else { destroyNativeTap(); return }
+        CGEvent.tapEnable(tap: port, enable: true)
+        if !KeyboardEventTapCoverage.currentProcessIsVerified(tap: port) { destroyNativeTap() }
     }
+
     private func destroyNativeTap(keepReleases: Bool = false) {
-        if keepReleases && !nativeHeld.isEmpty { return }
-        nativeTapGeneration &+= 1
-        nativeHeld = NativeScreenshotPresses()
-        if let nativeTap { CGEvent.tapEnable(tap: nativeTap, enable: false); CFMachPortInvalidate(nativeTap) }
-        if let nativeSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), nativeSource, .commonModes) }
-        nativeTap = nil; nativeSource = nil
+        if keepReleases && !listener.empty { return }
+        guard let nativeTap else { return }
+        listener.stop()
+        CGEvent.tapEnable(tap: nativeTap, enable: false)
+        CFMachPortInvalidate(nativeTap)
+        self.nativeTap = nil
+        listener = ScreenshotKeyListener()
+        status.tapActive = false
     }
+
     func handleNativeShortcut(_ type: CGEventType, event: CGEvent,
                               secureInput: @autoclosure () -> Bool = IsSecureEventInputEnabled()) -> Unmanaged<CGEvent>? {
-        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            // Recovery runs outside the keyboard callback; no repeated timer.
-            let generation = nativeTapGeneration
-            if nativeRecoveryQueued != generation {
-                nativeRecoveryQueued = generation
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, self.nativeTapGeneration == generation else { return }
-                    self.nativeRecoveryQueued = nil
-                    self.destroyNativeTap()
-                    if self.enabled && self.nativeRecovery.mayRetry(at: ProcessInfo.processInfo.systemUptime) {
-                        self.createNativeTapIfNeeded()
-                    } else if self.enabled {
-                        self.setStatus(issue: "截圖攔截反覆停用，請放開按鍵後按重新檢查。", result: "自動恢復已暫停")
-                    }
-                }
-            }
-            return Unmanaged.passUnretained(event)
-        }
-        guard !EventRewriter.isGeneratedByBridge(event) else {
-            return Unmanaged.passUnretained(event)
-        }
-        guard type == .flagsChanged || type == .keyDown || type == .keyUp else { return Unmanaged.passUnretained(event) }
-        let key = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
-        guard type == .flagsChanged || key == 1 || key == 105 || key == 20 || key == 21 else { return Unmanaged.passUnretained(event) }
-        let evidence = InputOriginEvidence(processID: Int32(truncatingIfNeeded: event.getIntegerValueField(.eventSourceUnixProcessID)),
-                                           stateID: event.getIntegerValueField(.eventSourceStateID))
-        if type == .flagsChanged {
-            // The policy transition sampled HID state. Only its own release can clear it.
-            if evidence.isSystemHID && InputEngine.modifiers(event.flags).isEmpty { awaitingNeutral = false }
-            return Unmanaged.passUnretained(event)
-        }
-        let origin = inputRouting.classify(evidence, physicalBackend: runtimePolicy?.input.backend ?? .eventTap)
-        let captureSource: SourceWorkToken?
-        switch origin {
-        case .physicalFallback: captureSource = nil
-        case .universalControl:
-            guard let producer = inputRouting.producers.first(where: { $0.processID == evidence.processID }) else {
-                return Unmanaged.passUnretained(event)
-            }
-            captureSource = .init(producer: producer)
-        case .virtualPassThrough where evidence.isSystemHID && runtimePolicy?.input.backend == .deviceHID:
-            captureSource = nil
-        default: return Unmanaged.passUnretained(event)
-        }
-        let scope = BackendCapabilities.eventTap.supports(runtimePolicy?.input.deviceScope ?? .allKeyboards, preferences: physicalPreferences)
-        let flags = InputEngine.modifiers(event.flags)
-        let kind: ScreenshotKind?
-        if (key == 20 || key == 21) && flags == [.command, .shift] {
-            kind = key == 20 ? .fullScreen : .region
-        } else if runtimePolicy?.input.backend == .deviceHID {
-            kind = WindowsScreenshotShortcuts.match(key: key, modifiers: flags,
-                windowsKey: shortcut.windowsKeyModifier, printScreen: shortcut.printScreenBehavior)
-        } else { kind = nil } // Windows chords have their own paired shortcut ledger.
-        let target = Int32(truncatingIfNeeded: event.getIntegerValueField(.eventTargetUnixProcessID))
-        let foreground = runtimePolicy?.input.foreground.processID ?? 0
-        let localDelivery = kind.map { DestinationSemanticPolicy.acceptsScreenshotDelivery(
-            target: target, foreground: foreground, kind: $0) } ?? false
-        let allowed = enabled && captureAllowed && scope && !awaitingNeutral && localDelivery && !secureInput()
-        let decision = nativeHeld.handle(key: key, evidence: evidence, source: captureSource, isDown: type == .keyDown,
-            isRepeat: event.getIntegerValueField(.keyboardEventAutorepeat) != 0, allowsCapture: allowed)
-        if !enabled && nativeHeld.isEmpty {
-            DispatchQueue.main.async { [weak self] in
-                guard let self, !self.enabled, self.nativeHeld.isEmpty else { return }
-                self.destroyNativeTap()
-            }
-        }
-        if decision == .passThrough { return Unmanaged.passUnretained(event) }
-        if decision == .capture, let kind, let token = capture.begin() {
-            sourceJob = captureSource; nativeFileJob = false
-            DispatchQueue.main.async { [weak self] in self?.beginCapture(token, kind: kind) }
-        }
-        return nil
-    }
-
-    private func destroyTap() {
-        tapGeneration &+= 1
-        if let tap { CGEvent.tapEnable(tap: tap, enable: false); CFMachPortInvalidate(tap) }
-        if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
-        tap = nil; source = nil
-        status.tapActive = false
-        shortcut.reset()
-    }
-
-    private func handle(_ type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
-        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            shortcut.reset()
-            let generation = tapGeneration
-            if recoveryQueued != generation {
-                recoveryQueued = generation
-                DispatchQueue.main.async { [weak self] in
-                    guard let self else { return }
-                    if self.recoveryQueued == generation { self.recoveryQueued = nil }
-                    // A delayed failure from an old tap must not destroy a new
-                    // tap after a toggle, permission repair or session change.
-                    guard self.enabled, self.tapGeneration == generation else { return }
-                    if self.recovery.mayRetry(at: ProcessInfo.processInfo.systemUptime) {
-                        self.performVerification(reason: "Event Tap 停用")
-                    } else {
-                        self.destroyTap()
-                        self.setStatus(issue: "截圖攔截反覆停用，已停止自動重試；請放開按鍵後重新開啟截圖開關。", result: "自動恢復已暫停")
-                        self.log("Event Tap 60 秒內反覆停用，停止自動重試")
-                    }
-                }
-            }
-            return Unmanaged.passUnretained(event)
-        }
-        guard enabled else { return Unmanaged.passUnretained(event) }
-        let evidence = InputOriginEvidence(processID: Int32(truncatingIfNeeded: event.getIntegerValueField(.eventSourceUnixProcessID)),
-                                           stateID: event.getIntegerValueField(.eventSourceStateID), ownEvent: EventRewriter.isGeneratedByBridge(event))
-        guard inputRouting.classify(evidence, physicalBackend: runtimePolicy?.input.backend ?? .eventTap) == .physicalFallback else {
-            return Unmanaged.passUnretained(event)
-        }
-        if type == .flagsChanged {
-            if InputEngine.modifiers(event.flags).isEmpty { awaitingNeutral = false }
-            return Unmanaged.passUnretained(event)
-        }
-        guard type == .keyDown || type == .keyUp else { return Unmanaged.passUnretained(event) }
-        let key = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
-        if key == 53 && type == .keyDown && jobKind == .region && !EventRewriter.isGeneratedByBridge(event) {
-            activeJob?.noteUserCancellation()
-        }
-        guard ScreenshotShortcut.supports(key) else { return Unmanaged.passUnretained(event) }
-        let physicalAllowed = BackendCapabilities.eventTap.supports(runtimePolicy?.input.deviceScope ?? .allKeyboards, preferences: physicalPreferences)
-        let decision = shortcut.handle(type: type, event: event,
-            foreground: runtimePolicy?.input.foreground.processID ?? 0,
-            allowsCapture: captureAllowed && physicalAllowed && !awaitingNeutral)
-        switch decision {
-        case .passThrough: return Unmanaged.passUnretained(event)
-        case .suppress: return nil
-        case .capture:
-            if IsSecureEventInputEnabled() || !accessibilityTrusted {
-                shortcut.reset()
-                return Unmanaged.passUnretained(event)
-            }
-            if let token = capture.begin() {
-                sourceJob = nil
-                nativeFileJob = false
-                let kind = shortcut.captureKind
-                DispatchQueue.main.async { [weak self] in self?.beginCapture(token, kind: kind) }
-            }
-            return nil
-        }
+        listener.consume(type, event: event, secureInput: secureInput()) ? nil : Unmanaged.passUnretained(event)
     }
 
     private func dismissPreview() {
         previewGeneration &+= 1
         previewPreparation?.cancel(); previewPreparation = nil
+        thumbnails.cancelPending()
         onDismissPreview?()
     }
 
@@ -688,6 +561,10 @@ public struct ScreenshotStatus: Equatable, Sendable {
         guard isAuthorized() else {
             if textJobToken == token { textJobToken = nil }
             if capture.complete(token) { setStatus(issue: "螢幕錄製權限不可用。", result: "permissionDenied") }
+            return
+        }
+        guard kind == .fullScreenSave || prepareDirectory() else {
+            if capture.complete(token) { setStatus(issue: "無法建立私人截圖暫存資料夾。", result: "writeFailed") }
             return
         }
         let destination = captureURL(for: kind)
@@ -821,7 +698,8 @@ public struct ScreenshotStatus: Equatable, Sendable {
             log("截圖無法讀取以複製（\(jobKind)）")
             return
         case .writeFailed:
-            setStatus(issue: "圖片已儲存，但無法寫入剪貼簿。", result: "儲存成功、複製失敗")
+            setStatus(issue: temporary ? "截圖無法寫入剪貼簿，暫存圖不會保留。" : "圖片已儲存，但無法寫入剪貼簿。",
+                      result: temporary ? "複製失敗" : "儲存成功、複製失敗")
             log("截圖剪貼簿寫入失敗（\(jobKind)）")
             return
         case .success: break
@@ -832,7 +710,10 @@ public struct ScreenshotStatus: Equatable, Sendable {
         log(temporary ? "截圖已複製（\(jobKind)）" : "截圖已儲存並複製（\(jobKind)）")
         if preparesPreview {
             let prepare = prepareThumbnail
-            let work = Task.detached(priority: .utility) { prepare(image.png) }
+            let bytes = image.png
+            let work = Task(priority: .utility) { [thumbnails] in
+                await thumbnails.prepare(bytes, using: prepare)
+            }
             previewPreparation = work
             let thumbnail = await work.value
             guard previewGeneration == generation else { return }
@@ -862,10 +743,11 @@ public struct ScreenshotStatus: Equatable, Sendable {
         let directory = captureDirectory(for: kind)
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss"
-        let name = Self.temporaryCapturePrefix + "\(formatter.string(from: Date()))-\(UUID().uuidString.prefix(8)).png"
+        let name = Self.temporaryCapturePrefix + "\(formatter.string(from: Date()))-\(UUID().uuidString).png"
         return directory.appendingPathComponent(name)
     }
 
+    /// Compatibility seam for replaying older native-file jobs in tests. Production uses the capture driver.
     /// Keep cancellation across Pause/resume until a new screenshot shortcut.
     /// A late file from macOS's still-open selection must not acquire a new epoch.
     func noteNativeScreenshotShortcut() {
@@ -889,7 +771,7 @@ public struct ScreenshotStatus: Equatable, Sendable {
         if let captureDirectoryOverride { return captureDirectoryOverride }
         // Save-to-disk is explicit (Win+PrintScreen). Region/native shortcuts
         // use a private temporary file; no Desktop watch or folder TCC at launch.
-        return kind == .fullScreenSave ? desktopDirectory() : fileManager.temporaryDirectory
+        return kind == .fullScreenSave ? desktopDirectory() : privateDirectory
     }
 
     private func desktopDirectory() -> URL {
@@ -897,15 +779,10 @@ public struct ScreenshotStatus: Equatable, Sendable {
             ?? fileManager.homeDirectoryForCurrentUser.appendingPathComponent("Desktop")
     }
 
-    private func nativeScreenshotDirectory() -> URL {
-        if let captureDirectoryOverride { return captureDirectoryOverride }
-        return ScreenshotFolderAccess.currentDirectory(fileManager: fileManager)
-    }
-
     private func setStatus(issue: String?, result: String) {
         status.issue = issue
         status.lastResult = result
-        status.tapActive = nativeTap.map { CGEvent.tapIsEnabled(tap: $0) } ?? false
+        status.tapActive = enabled && (nativeTap.map { CGEvent.tapIsEnabled(tap: $0) } ?? false)
         status.isBusy = capture.hasActiveCapture
         status.recognizingText = processing != nil && textJobToken != nil
         onChange?(status)

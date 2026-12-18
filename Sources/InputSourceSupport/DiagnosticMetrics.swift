@@ -3,17 +3,23 @@ import Foundation
 import InputSourceCore
 
 final class DiagnosticMetrics {
-    static let shared = DiagnosticMetrics()
+    static let shared = DiagnosticMetrics(defaults: .standard, migrate: true, log: FileLogger.shared.log)
 
-    private let store = InputSourceStatisticsStore(defaults: .standard)
+    private let store: InputSourceStatisticsStore
+    private let log: (String) -> Void
+    private let clock: () -> Date
 
-    private init() {
+    init(defaults: UserDefaults, migrate: Bool = false, log: @escaping (String) -> Void = { _ in },
+         clock: @escaping () -> Date = Date.init) {
+        store = InputSourceStatisticsStore(defaults: defaults)
+        self.log = log
+        self.clock = clock
         // This migration reads statistical fields only, never old guard settings
         // or running processes. The prior helper need not be installed.
-        if !store.previousStatisticsMigrationCompleted {
+        if migrate && !store.previousStatisticsMigrationCompleted {
             let previous = UserDefaults.standard.persistentDomain(forName: "com.local.VChewingGuard")
             if store.importPreviousStatistics(previous) {
-                FileLogger.shared.log("Previous input-source statistics imported once")
+                log("Previous input-source statistics imported once")
             }
         }
     }
@@ -27,10 +33,10 @@ final class DiagnosticMetrics {
     var recentVChewingRestoreTimes: [Date] { statistics.recentVChewingRestores }
 
     func recordSelectionSuccess(automatic: Bool, restoredVChewing: Bool) {
-        let now = Date()
+        let now = clock()
         store.recordSelectionSuccess(automatic: automatic, restoredVChewing: restoredVChewing, at: now)
         if restoredVChewing {
-            FileLogger.shared.log("Guard restored vChewing Traditional at \(Self.timestamp(now)); total restores: \(vChewingRestoreCount)")
+            log("Guard restored vChewing Traditional at \(Self.timestamp(now)); total restores: \(vChewingRestoreCount)")
         }
     }
 

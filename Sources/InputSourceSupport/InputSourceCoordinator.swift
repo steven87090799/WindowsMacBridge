@@ -153,8 +153,8 @@ public struct InputSourceStatus: Equatable, Sendable {
         result.preset = AppSettings.hotkeyPreset
         result.desired = controller.desired
         result.suspension = suspension
-        result.summary = suspension?.rawValue ?? controller.statusText
         let current = controller.inputSources.currentSource()
+        result.summary = suspension?.rawValue ?? controller.statusText(currentIdentifier: current.identifier)
         result.current = current.identifier ?? "unknown"
         result.currentName = current.localizedName ?? result.current
         result.selectionConfirmed = suspension == nil && controller.isSelectionConfirmed(currentIdentifier: current.identifier)

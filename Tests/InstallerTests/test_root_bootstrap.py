@@ -69,6 +69,9 @@ class RootBootstrapTests(unittest.TestCase):
         executed = record.read_text().splitlines()[0]
         self.assertTrue(executed.startswith(str(boot)) and not executed.startswith(str(app)), executed)
 
+        self.assertIn('--verify --strict -R =identifier "local.WindowsMacBridge" ' + str(boot), log.read_text())
+        self.assertEqual(list(boot.iterdir()), [])
+
     def test_launchers_never_hand_root_a_user_script_path(self):
         for script in ['LaunchEmbeddedInstall.sh', 'LaunchEmbeddedUninstall.sh']:
             text = (ROOT/'Resources/Installer'/script).read_text()

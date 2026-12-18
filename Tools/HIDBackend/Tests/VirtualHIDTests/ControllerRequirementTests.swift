@@ -28,23 +28,30 @@ struct ControllerRequirementTests {
               let hash = values[kSecCodeInfoUnique as String] as? Data else { return nil }
         return (identifier, hash)
     }
-    private static func ping(_ requirement: String) async -> Bool {
+    @Test func failedOpenHasBoundedRetries() {
+        var retry = CaptureRetry()
+        #expect((0..<6).compactMap { _ in retry.nextDelay() } == [0.1, 0.5, 2])
+        #expect(retry.exhausted)
+    }
+
+    private enum PingResult: Equatable { case reply(Bool), transport(String, Int), timeout }
+    private static func ping(_ requirement: String) async -> PingResult {
         let service = RequirementPingService(requirement: requirement)
         let listener = NSXPCListener.anonymous(); listener.delegate = service; listener.resume()
         defer { listener.invalidate() }
         let connection = NSXPCConnection(listenerEndpoint: listener.endpoint)
         connection.remoteObjectInterface = NSXPCInterface(with: RequirementPing.self)
         connection.resume(); defer { connection.invalidate() }
-        return await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+        return await withCheckedContinuation { (continuation: CheckedContinuation<PingResult, Never>) in
             let once = OnceFlag()
-            let proxy = connection.remoteObjectProxyWithErrorHandler { _ in
-                if once.claim() { continuation.resume(returning: false) }
+            let proxy = connection.remoteObjectProxyWithErrorHandler { error in
+                if once.claim() { continuation.resume(returning: .transport((error as NSError).domain, (error as NSError).code)) }
             } as? RequirementPing
-            proxy?.ping { value in if once.claim() { continuation.resume(returning: value) } }
+            proxy?.ping { value in if once.claim() { continuation.resume(returning: .reply(value)) } }
             // Harness deadline only: a mismatched peer is rejected through the error
             // handler; this bound must outlast XPC stalls on loaded CI runners.
             DispatchQueue.global().asyncAfter(deadline: .now() + 30) {
-                if once.claim() { continuation.resume(returning: false) }
+                if once.claim() { continuation.resume(returning: .timeout) }
             }
         }
     }
@@ -69,9 +76,11 @@ struct ControllerRequirementTests {
         guard let own, let matching = ControllerCodeRequirement.make(identifier: own.identifier, cdhash: own.cdhash) else {
             Issue.record("test host signing identity unusable for a requirement"); return
         }
-        #expect(await Self.ping(matching))
+        #expect(await Self.ping(matching) == .reply(true))
         var other = own.cdhash; other[0] ^= 0xff
         let mismatched = ControllerCodeRequirement.make(identifier: own.identifier, cdhash: other)!
-        #expect(await !Self.ping(mismatched))
+        let result = await Self.ping(mismatched)
+        #expect(result == .transport(NSCocoaErrorDomain, NSXPCConnectionInvalid) ||
+                result == .transport(NSCocoaErrorDomain, NSXPCConnectionInterrupted))
     }
 }

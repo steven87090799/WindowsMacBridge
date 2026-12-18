@@ -108,7 +108,15 @@ private final class HIDConnectionLifetime: @unchecked Sendable {
     public private(set) var releaseUnconfirmed = false
     /// Outcome of the most recent lease that may have owned capture.
     public private(set) var lastReleaseOutcome: HIDReleaseOutcome?
-    public func clearUnconfirmedRelease() { releaseUnconfirmed = false }
+    private var configurationFailures = 0
+    public func clearUnconfirmedRelease() {
+        releaseUnconfirmed = false
+        configurationFailures = 0
+    }
+    private func configurationFailed() {
+        configurationFailures += 1
+        disconnect()
+    }
     private let liveness: HIDHelperLiveness
     private var verifiedStatusAt: TimeInterval?
     private var permissionProbeID: UUID?
@@ -345,6 +353,9 @@ private final class HIDConnectionLifetime: @unchecked Sendable {
         case .timedOut: status.state = "停止未獲確認；已銷毀舊連線。確認鍵盤正常後按「恢復／重啟引擎」。"
         case .transportLost: status.state = "背景元件連線中斷且未確認釋放鍵盤；確認鍵盤正常後按「恢復／重啟引擎」。"
         }
+        if outcome.confirmsRelease && configurationFailures > 0 {
+            status.state = configurationFailures >= 3 ? "進階設定連續失敗，請重啟引擎。" : "進階設定失敗，等待重試。"
+        }
         if notify { onOwnershipChange?() }
     }
     /// The helper's PID is known once it has answered; its start time detects PID reuse.
@@ -362,10 +373,10 @@ private final class HIDConnectionLifetime: @unchecked Sendable {
     }
     public nonisolated func receiveStatus(_ data: Data, generation: UInt64) {}
     private func tick() {
-        guard backendActive, configuration.enabled, !releasePending else { return }
+        guard backendActive, configuration.enabled, !releasePending, !releaseUnconfirmed, configurationFailures < 3 else { return }
         let now = ProcessInfo.processInfo.systemUptime
         if inFlight {
-            if now - sentAt > 1 { disconnect(); status.state = "Helper 回應逾時；已停止擷取" }
+            if now - sentAt > configureReplyTimeout { configurationFailed(); status.state = "Helper 回應逾時；已停止擷取" }
             return
         }
 
@@ -398,7 +409,7 @@ private final class HIDConnectionLifetime: @unchecked Sendable {
         requestTimeout?.cancel()
         let timeout = DispatchWorkItem { [weak self] in MainActor.assumeIsolated {
             guard let self, self.connectionIdentity == connectionIdentity, self.inFlight else { return }
-            self.disconnect(); self.status.state = "進階背景元件回應逾時；請重新啟動引擎。"
+            self.configurationFailed(); self.status.state = "進階背景元件回應逾時；請重新啟動引擎。"
             self.onOwnershipChange?()
         } }
         requestTimeout = timeout; DispatchQueue.main.asyncAfter(deadline: .now() + configureReplyTimeout, execute: timeout)
@@ -422,7 +433,8 @@ private final class HIDConnectionLifetime: @unchecked Sendable {
                 guard self.backendActive, sentGeneration == self.generation, sentActionEpoch == self.actionEpoch else { self.tick(); return }
                 guard data.count <= 16384, let status = try? JSONDecoder().decode(HIDStatus.self, from: data),
                       status.version == HIDService.protocolVersion, status.devices.count <= 16,
-                      status.devices.allSatisfy({ $0.identity.utf8.count <= 128 && $0.product.utf8.count <= 256 }) else { self.disconnect(); return }
+                      status.devices.allSatisfy({ $0.identity.utf8.count <= 128 && $0.product.utf8.count <= 256 }) else { self.configurationFailed(); return }
+                self.configurationFailures = 0
                 self.status = status
                 self.verifiedStatusAt = ProcessInfo.processInfo.systemUptime
                 self.onOwnershipChange?()

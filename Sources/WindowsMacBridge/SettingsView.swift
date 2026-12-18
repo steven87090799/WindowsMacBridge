@@ -458,7 +458,10 @@ struct SettingsView: View {
             Section("處理計數與延遲") {
                 LabeledContent("處理事件／翻譯事件", value: "\(controller.status.processed)／\(controller.status.translated)")
                 explanation("處理數包含引擎接收到的事件，翻譯數是實際套用規則的事件。數字不含輸入文字；在穿透 App 中增加處理數但沒有翻譯屬正常。")
-                LabeledContent("最大觀測處理時間", value: String(format: "%.2f µs", controller.status.maxMicroseconds))
+                LabeledContent("鍵盤／HID 回呼最長時間", value: String(format: "%.2f µs", controller.status.maxMicroseconds))
+                LabeledContent("左鍵回呼最長時間", value: String(format: "%.2f µs", controller.status.pointerMaxMicroseconds))
+                LabeledContent("安全限制或容量不足而略過的放鍵", value: String(controller.status.suppressedReleases))
+                Text("回呼計時包含提早返回，不含系統排程、截圖處理或收到按鍵後的畫面更新。").font(.caption)
                 explanation("只量測引擎 callback 的最大處理時間，1 ms = 1000 µs；不包含完整 macOS／App／遠端網路延遲，也不等於端到端速度。")
                 Button("重新整理計數") { controller.refreshEngineStatus() }
                 explanation("一般打字不會為了計數喚醒主執行緒；開啟 5 分鐘診斷時即時更新，否則按此或狀態改變時更新。")

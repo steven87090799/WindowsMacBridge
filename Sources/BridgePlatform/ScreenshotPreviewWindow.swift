@@ -102,13 +102,14 @@ import BridgeCore
     }
 
     private func copyImage() {
-        guard !closed else { return }
-        copyTask?.cancel()
+        guard !closed, copyTask == nil else { return }
         let sourceURL = sourceURL
         copyTask = Task { [weak self] in
             let worker = Task.detached(priority: .userInitiated) { ScreenshotImagePreparation.prepare(at: sourceURL) }
             let payload = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
-            guard let self, !Task.isCancelled, let payload else { return }
+            guard let self else { return }
+            copyTask = nil
+            guard !closed, !Task.isCancelled, let payload else { return }
             _ = ScreenshotClipboard.write(payload, to: clipboard)
         }
     }
@@ -119,7 +120,8 @@ import BridgeCore
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.capsLock, .numericPad, .function])
         if event.keyCode == 8, flags == .control || flags == .command {
-            copyImage?(); return true
+            if !event.isARepeat { copyImage?() }
+            return true
         }
         return super.performKeyEquivalent(with: event)
     }

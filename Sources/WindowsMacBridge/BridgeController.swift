@@ -112,7 +112,6 @@ import IOKit.hid
     private let screenshot = ScreenshotManager()
     private var screenshotPreview: ScreenshotThumbnailPresenter?
     private let macBookKeyboard = MacBookKeyboardMapper()
-    private let finderPublisher = FinderModePublisher()
     private var registry: ApplicationRegistry?
     private var timer: Timer?
     private var timerPlan: RuntimeWakePlan = .stopped
@@ -214,8 +213,8 @@ import IOKit.hid
             guard let self else { return false }
             return sourceSuspension(for: currentApplicationContext()) == nil
         }
+        refreshRecipientContexts()
         refreshApplication()
-        refreshLayout()
         let center = NSWorkspace.shared.notificationCenter
         observe(center, NSWorkspace.didActivateApplicationNotification) { $0.refreshApplication() }
         applicationActivationObserver = NotificationCenter.default.addObserver(
@@ -226,14 +225,28 @@ import IOKit.hid
                 self.refreshPermissions()
             }
         }
-        observe(center, NSWorkspace.didTerminateApplicationNotification) { $0.refreshApplication() }
-        observe(center, NSWorkspace.didLaunchApplicationNotification) { $0.refreshRecipientContexts(); $0.publish() }
+        for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
+            observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+                let pid = app.processIdentifier
+                MainActor.assumeIsolated {
+                    guard let self, self.running, pid > 0 else { return }
+                    // Resolve the current occupant, never trust an old termination for a reused PID.
+                    if let live = NSRunningApplication(processIdentifier: pid), !live.isTerminated {
+                        self.recipientContexts[pid] = self.applicationContext(live)
+                        self.remoteRegistry.applicationLaunched(pid, path: live.executableURL?.path)
+                    } else { self.recipientContexts.removeValue(forKey: pid) }
+                    if self.context.processID == pid { self.refreshApplication() }
+                    else { self.publish() }
+                }
+            })
+        }
         observe(center, NSWorkspace.willSleepNotification) { $0.setSuspended(.systemSleep, true) }
-        observe(center, NSWorkspace.didWakeNotification) { $0.setSuspended(.systemSleep, false); $0.refreshMacBookKeyboard(); $0.refreshApplication() }
+        observe(center, NSWorkspace.didWakeNotification) { $0.setSuspended(.systemSleep, false) }
         observe(center, NSWorkspace.screensDidSleepNotification) { $0.setSuspended(.screensSleep, true) }
         observe(center, NSWorkspace.screensDidWakeNotification) { $0.setSuspended(.screensSleep, false) }
         observe(center, NSWorkspace.sessionDidResignActiveNotification) { $0.setSuspended(.inactiveSession, true) }
-        observe(center, NSWorkspace.sessionDidBecomeActiveNotification) { $0.setSuspended(.inactiveSession, false); $0.refreshApplication() }
+        observe(center, NSWorkspace.sessionDidBecomeActiveNotification) { $0.setSuspended(.inactiveSession, false) }
         inputSources.start()
         screenshot.onChange = { [weak self] status in
             if self?.screenshotStatus != status { self?.screenshotStatus = status }
@@ -251,10 +264,9 @@ import IOKit.hid
             if self.remoteSources != self.remoteRegistry.statuses { self.remoteSources = self.remoteRegistry.statuses }
             self.publish()
         }
-        observe(center, NSWorkspace.didLaunchApplicationNotification) { $0.remoteRegistry.discover() }
         observe(center, NSWorkspace.didTerminateApplicationNotification) { $0.remoteRegistry.maintain([]) }
         refreshPermissions()
-        engine.setActivityHandler { [weak self] in self?.tick() }
+        engine.setActivityHandler { [weak self] in self?.tick(inputActivity: true) }
         hidSlot.onOwnershipChange = { [weak self] in self?.tick() }
         engine.start()
         publish()
@@ -312,7 +324,6 @@ import IOKit.hid
         remoteRegistry.configure(active: false, preferences: settings.remoteSources)
         remoteRegistry.onChange = nil
         calibration.cancel()
-        finderPublisher.stop()
         timer?.invalidate(); timer = nil; timerPlan = .stopped
         for observer in observers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
         observers.removeAll()
@@ -330,21 +341,23 @@ import IOKit.hid
     }
     /// Engine counters are pulled on demand; key edges no longer wake the host.
     func refreshEngineStatus() { tick() }
-    private func tick() {
-        engine.maintain()
-        remoteRegistry.maintain(observations: engine.producerInbox.takeObservations())
+    private func tick(inputActivity: Bool = false) {
+        if !inputActivity { engine.maintain() }
+        let observations = engine.producerInbox.takeObservations()
+        if !inputActivity || !observations.isEmpty { remoteRegistry.maintain(observations: observations) }
+        var recipientsChanged = false
         for pid in engine.recipientInbox.take() {
             if let app = NSRunningApplication(processIdentifier: pid),
                let value = applicationContext(app), value.processID == pid {
-                if recipientContexts[pid] != value { recipientContexts[pid] = value }
+                if recipientContexts[pid] != value { recipientContexts[pid] = value; recipientsChanged = true }
             } else {
-                recipientContexts.removeValue(forKey: pid)
+                if recipientContexts.removeValue(forKey: pid) != nil { recipientsChanged = true }
             }
         }
-        screenshot.applyInputRouting(remoteRegistry.snapshot)
+        if !inputActivity || !observations.isEmpty { screenshot.applyInputRouting(remoteRegistry.snapshot) }
         // Reuse the existing lifecycle tick only while a mapping mutation is waiting.
         if macBookKeyboardStatus.awaitingNeutral { refreshMacBookKeyboard() }
-        let previousPassThrough = status.manualPassThrough
+        let previousStatus = status
         let previousAccessibility = status.accessibility
         let previousPosting = status.postAccess
         let previousListening = status.listenAccess
@@ -371,16 +384,17 @@ import IOKit.hid
             settings.screenshotAutoCopy {
             screenshot.verifyAndRepair(reason: "鍵盤控制／輸入監控權限變更")
         }
-        if previousPassThrough != status.manualPassThrough {
-            publish()
-        }
         if let until = pauseUntil, until <= Date() { resume() }
         if let until = debugUntil, until <= Date() { setDiagnostics(false) }
         if status.emergencyPaused && !lastEmergency {
             pausedUntilRestart = true; pauseUntil = nil; publish()
         }
         lastEmergency = status.emergencyPaused
-        publish()
+        if !inputActivity || recipientsChanged || previousStatus.manualPassThrough != next.manualPassThrough ||
+            previousStatus.secureInput != next.secureInput || previousStatus.emergencyPaused != next.emergencyPaused ||
+            previousAccessibility != next.accessibility || previousPosting != next.postAccess || previousListening != next.listenAccess {
+            publish()
+        }
         if changed { onStatusChange?() }
     }
     private func refreshLayout() {
@@ -403,10 +417,10 @@ import IOKit.hid
         recipientOverrides = settings.overrides
     }
     private func refreshApplication() {
-        refreshRecipientContexts()
         context = currentApplicationContext()
+        if context.processID > 0 { recipientContexts[context.processID] = context }
         if context.processID == ProcessInfo.processInfo.processIdentifier { refreshPermissions() }
-        refreshMacBookKeyboard()
+        if macBookKeyboardStatus.awaitingNeutral { refreshMacBookKeyboard() }
         if context.processID != ProcessInfo.processInfo.processIdentifier { targetApp = context }
         refreshLayout()
         publish()
@@ -487,8 +501,10 @@ import IOKit.hid
     private func setSuspended(_ reason: SuspensionReason, _ suspended: Bool) {
         if suspended { suspensionReasons.insert(reason) } else { suspensionReasons.remove(reason) }
         sessionEpoch &+= 1
-        if !suspended {
+        if !suspended && sessionActive {
             refreshMacBookKeyboard()
+            refreshRecipientContexts()
+            refreshApplication()
         }
         if !suspended && settings.screenshotAutoCopy {
             screenshot.verifyAndRepair(reason: "Session 恢復")
@@ -501,10 +517,15 @@ import IOKit.hid
             remoteRegistry.discover()
         }
     }
+    private var lastMappingPolicy: (enabled: Bool, native: Bool, active: Bool, restart: UInt64)?
     private func configureMacBookKeyboard(configuration: EngineConfiguration) {
         let native = configuration.usesNativePhysicalMapping
-        macBookKeyboard.configure(enabled: settings.macBookFnControlSwap &&
-            policy.current?.permitsPhysicalNormalization == true,
+        let enabled = settings.macBookFnControlSwap && policy.current?.permitsPhysicalNormalization == true
+        if let old = lastMappingPolicy, old == (enabled, native, sessionActive, restartToken),
+           macBookKeyboardStatus.issue == nil, !macBookKeyboardStatus.restorePending,
+           !macBookKeyboardStatus.awaitingNeutral { return }
+        lastMappingPolicy = (enabled, native, sessionActive, restartToken)
+        macBookKeyboard.configure(enabled: enabled,
             eventTapBackend: native, sessionActive: sessionActive)
         macBookKeyboardStatus = macBookKeyboard.status
     }
@@ -654,7 +675,6 @@ import IOKit.hid
         if previous?.input.backend != snapshot.input.backend { hid?.update(stopped, active: false) }
         configureMacBookKeyboard(configuration: config)
         config.nativeMappingAwaitingNeutral = macBookKeyboardStatus.awaitingNeutral
-        finderPublisher.setEnabled(false)
         screenshot.applyRuntimePolicy(snapshot, windowsKey: settings.windowsKeyModifier,
                                       printScreen: settings.printScreenBehavior)
         screenshot.applyInputRouting(config.inputRouting)

@@ -1,3 +1,5 @@
+> 歷史快照。現行行為請看 [使用說明](../README.md) 和 [驗收指南](../Resources/AcceptanceGuide.md)。
+
 # WindowsMacBridge 上線前修復與驗證報告
 
 > 文中標示的本機檔案屬於當時的驗證紀錄，未隨 GitHub 倉庫提供。

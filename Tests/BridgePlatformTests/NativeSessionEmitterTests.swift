@@ -1,9 +1,18 @@
 import CoreGraphics
 import Testing
 import BridgeCore
+import BridgeCore
 @testable import BridgePlatform
 
 struct NativeSessionEmitterTests {
+    @Test func allSystemKeyOutputsHaveASessionRoute() {
+        let rules = WindowsCompatibilityRules.system + WindowsCompatibilityRules.systemExtras
+        for rule in rules {
+            #expect(NativeSessionEmitter.requiresSessionRouting(rule.id) == (rule.action == nil))
+        }
+        #expect(NativeSessionEmitter.requiresSessionRouting("windows.nativeAppSwitch.held"))
+    }
+
     @Test func nativeSystemShortcutsReturnToSessionRoutingWithoutPretendingToBePhysicalHID() {
         for rule in ["karabiner.11", "windows.winR", "windows.winTab", "windows.nativeAppSwitch", "windows.nativeAppSwitch.modifier"] {
             #expect(NativeSessionEmitter.requiresSessionRouting(rule))

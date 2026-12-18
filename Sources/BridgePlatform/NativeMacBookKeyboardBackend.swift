@@ -113,7 +113,7 @@ private struct NativeKeyboardObservation: @unchecked Sendable {
     // TN2450 specifies UserKeyMapping with HIDKeyboardModifierMappingSrc/Dst.
     // The system ModifierMappingPairs table is read only for conflict detection.
     public func write(_ mapping: [NativeKeyMapping], serviceID: UInt64) -> Bool {
-        guard let service = handles[serviceID],
+        guard MacBookFnControlMapping.valid(mapping), let service = handles[serviceID],
               services()?.contains(where: { $0.identity.registryID == serviceID &&
                   $0.identity.isLocalMacBookKeyboard(portable: portable) }) == true else { return false }
         let value = mapping.map { [Self.sourceKey: NSNumber(value: $0.source),
@@ -122,7 +122,7 @@ private struct NativeKeyboardObservation: @unchecked Sendable {
     }
     static func decode(_ value: Any?) -> [NativeKeyMapping]? {
         guard let value else { return [] }
-        guard let pairs = value as? [[String: Any]], pairs.count <= 256 else { return nil }
+        guard let pairs = value as? [[String: Any]], pairs.count <= MacBookFnControlMapping.maximumPairs else { return nil }
         var result: [NativeKeyMapping] = []
         for pair in pairs {
             guard Set(pair.keys) == [sourceKey, destinationKey],

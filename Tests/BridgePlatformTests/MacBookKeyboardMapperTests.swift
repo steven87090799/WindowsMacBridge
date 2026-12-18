@@ -46,6 +46,22 @@ import BridgeCore
         }
     }
 
+    @Test(arguments: [253, 254, 256])
+    func finalMappingMustFitTheReadbackLimit(count: Int) {
+        let (name, defaults) = defaults()
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(name + ".journal")
+        defer { defaults.removePersistentDomain(forName: name); try? FileManager.default.removeItem(at: url) }
+        let backend = KeyboardBackendFixture()
+        backend.rows[0].userMapping = (0..<count).map { NativeKeyMapping(UInt64($0), UInt64($0)) }
+        let mapper = MacBookKeyboardMapper(backend: backend, defaults: defaults, journalURL: url)
+        mapper.configure(enabled: true)
+        if count == 253 { #expect(backend.writes.first?.1.count == 256) }
+        else {
+            #expect(backend.writes.isEmpty)
+            #expect(!FileManager.default.fileExists(atPath: url.path))
+        }
+    }
+
     @Test func partialMappingFailureRemainsVisibleAlongsideSuccessfulServices() {
         let (name, defaults) = defaults()
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(name + ".journal")

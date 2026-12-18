@@ -24,7 +24,7 @@ public struct SystemApplicationActivation: Sendable {
 }
 
 /// A bounded mailbox separates the keyboard callback from AppKit, AX and pasteboard work.
-/// No clipboard payload or AX text/value attribute is read. Basic copy/paste
+/// Only a pending Finder cut compares file URLs in memory. No text is read. Basic copy/paste
 /// rewrites bypass this mailbox; only Finder's file-move intent needs it.
 public final class ShortcutActionDispatcher: @unchecked Sendable {
     private struct Request: Sendable {
@@ -63,6 +63,7 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
     private let keyEmitter: (@MainActor @Sendable (UInt16, Modifiers, ApplicationContext) -> Bool)?
     private let finderPasteboard: @MainActor @Sendable () -> NSPasteboard
     private let finderFocus: (@Sendable (Int32) async -> FinderFocus)?
+    private let finderSelection: (@Sendable () -> [URL])?
     private let textFocus: (@Sendable (Int32) async -> Bool)?
     @MainActor private var cut = FinderCutState()
     @MainActor private var armedCut: Request?
@@ -85,11 +86,13 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
                 keyEmitter: (@MainActor @Sendable (UInt16, Modifiers, ApplicationContext) -> Bool)? = nil,
                 finderPasteboard: @escaping @MainActor @Sendable () -> NSPasteboard = { .general },
                 finderFocus: (@Sendable (Int32) async -> FinderFocus)? = nil,
+                finderSelection: (@Sendable () -> [URL])? = nil,
                 textFocus: (@Sendable (Int32) async -> Bool)? = nil) {
         self.marker = marker; self.authorization = authorization; self.clock = clock; self.systemOpener = systemOpener
         self.terminalSelection = terminalSelection; self.terminalKeyEmitter = terminalKeyEmitter
         self.keyEmitter = keyEmitter; self.finderPasteboard = finderPasteboard; self.finderFocus = finderFocus
         self.textFocus = textFocus
+        self.finderSelection = finderSelection
     }
 
     @MainActor public func observeActiveWindow(processID: Int32) {
@@ -156,6 +159,7 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
         } else { windowTarget = nil }
         let lifetime: Double
         switch action {
+        case .textNavigation: lifetime = 0.15
         case .system: lifetime = 10 // Native App startup can exceed a keyboard action's 0.6s lifetime.
         default: lifetime = 0.6
         }
@@ -269,9 +273,31 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
         }
     }
 
-    private func readFinderFocus(pid: Int32) async -> FinderFocus {
-        if let finderFocus { return await finderFocus(pid) }
-        return await Task.detached(priority: .userInitiated) { FinderFocusReader.read(pid: pid) }.value
+    private func readFinderFocus(pid: Int32, cutting: Bool) async -> (FinderFocus, [URL]) {
+        if let finderFocus { return (await finderFocus(pid), cutting ? finderSelection?() ?? [] : []) }
+        return await Task.detached(priority: .userInitiated) {
+            var selection: [URL]? = cutting ? [] : nil
+            let focus = FinderFocusReader.read(pid: pid, selection: &selection)
+            return (focus, selection ?? [])
+        }.value
+    }
+
+    @MainActor private func matchesSelection(_ urls: [URL], on board: NSPasteboard) -> Bool {
+        guard !urls.isEmpty, urls.count <= FinderFocusReader.selectionLimit,
+              let items = board.pasteboardItems, items.count == urls.count else { return false }
+        // Compare byte-exact local paths. No alias resolution, disk access or persisted names.
+        func path(_ url: URL) -> Data? {
+            guard url.isFileURL, (url.host ?? "").isEmpty, url.query == nil, url.fragment == nil,
+                  url.path.hasPrefix("/"), !url.path.utf8.contains(0) else { return nil }
+            return Data(url.path.utf8)
+        }
+        var expected = Set(urls.compactMap(path))
+        guard expected.count == urls.count else { return false }
+        for item in items {
+            guard let value = item.string(forType: .fileURL), let url = URL(string: value),
+                  let key = path(url), expected.remove(key) != nil else { return false }
+        }
+        return expected.isEmpty
     }
 
     @MainActor private func performFinder(_ action: FinderAction, request: Request) async {
@@ -297,14 +323,14 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
             clipboardIntent.finish(request.cutTicket)
             _ = emit(9, .command, request: request); return
         }
-        var focus = await readFinderFocus(pid: pid)
+        var (focus, selection) = await readFinderFocus(pid: pid, cutting: action == .cut)
         if focus == .unknown, action == .cut || action == .paste,
            allowed(request), clipboardIntent.isCurrent(request.cutTicket) {
             // Finder can briefly leave its focus chain incomplete during tab navigation.
             // Give AX one more read within the same authorized clipboard request.
             try? await Task.sleep(for: .milliseconds(20))
             if allowed(request), clipboardIntent.isCurrent(request.cutTicket) {
-                focus = await readFinderFocus(pid: pid)
+                (focus, selection) = await readFinderFocus(pid: pid, cutting: action == .cut)
             }
         }
         guard allowed(request), action != .cut || clipboardIntent.isCurrent(request.cutTicket) else {
@@ -329,12 +355,16 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
                 if focus != .text { report("Finder 未確認檔案區域，已送出原生剪下。") }
                 return
             }
+            guard !selection.isEmpty else {
+                report("無法核對 Finder 選取項目，僅複製。")
+                return
+            }
             // Copy was already sent inside the request lifetime. Give its
             // metadata a separate bounded wait, while still checking the same
             // source, foreground, authorization and cancellation on every read.
             for _ in 0..<20 {
                 try? await Task.sleep(for: .milliseconds(20))
-                guard allowed(request, ignoreDeadline: true), clipboardIntent.isCurrent(request.cutTicket) else {
+                guard isCurrent(request, ignoreDeadline: true), clipboardIntent.isCurrent(request.cutTicket) else {
                     report("Finder 剪下已取消。")
                     return
                 }
@@ -347,6 +377,11 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
                 // Finder may publish the file type after its new revision is
                 // first visible. Never accept it across a second revision.
                 guard pasteboard.types?.contains(.fileURL) == true, pasteboard.changeCount == changed else { continue }
+                guard matchesSelection(selection, on: pasteboard), allowed(request, ignoreDeadline: true),
+                      clipboardIntent.isCurrent(request.cutTicket), pasteboard.changeCount == changed else {
+                    report("剪貼簿與 Finder 選取項目無法核對，僅複製。")
+                    return
+                }
                 cut.arm(changeCount: changed, finderPID: pid, now: ProcessInfo.processInfo.systemUptime)
                 armedCut = request
                 report("Finder 檔案已複製，等待移動貼上（5 分鐘內有效）。")
@@ -469,9 +504,47 @@ enum FinderFocusReader {
         return chain[...index].contains(where: \.hasFileSelection) ? .files : .folder
     }
 
-    /// Runs on a worker. Reads roles/identifiers/descriptions of the focus chain and
-    /// one selected child's file metadata, never selected text or document values.
-    static func read(pid: Int32) -> FinderFocus {
+    /// Capture a bounded, complete URL set only during explicit Finder cut.
+    /// Never inspect selected text, filenames from labels, or document values.
+    static let selectionLimit = 128
+    /// Finder on macOS 27 can expose AXList → selected AXGroup → AXImage.
+    /// Follow only a single unambiguous wrapper, never arbitrary descendants.
+    private static func selectedFileURL(_ element: AXUIElement, deadline: Double) -> URL? {
+        func file(_ node: AXUIElement) -> URL? {
+            var url: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(node, kAXURLAttribute as CFString, &url) == .success,
+                  let value = url as? URL, value.isFileURL else { return nil }
+            return value
+        }
+        if let direct = file(element) { return direct }
+        var role: CFTypeRef?, children: CFArray?
+        guard ProcessInfo.processInfo.systemUptime < deadline,
+              AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role) == .success,
+              role as? String == kAXGroupRole,
+              AXUIElementCopyAttributeValues(element, kAXChildrenAttribute as CFString, 0, 2, &children) == .success,
+              let items = children as? [AXUIElement], items.count == 1, let child = items.first else { return nil }
+        AXUIElementSetMessagingTimeout(child, 0.01)
+        guard AXUIElementCopyAttributeValue(child, kAXRoleAttribute as CFString, &role) == .success,
+              role as? String == kAXImageRole else { return nil }
+        return file(child)
+    }
+
+    private static func selectedURLs(_ element: AXUIElement, deadline: Double) -> [URL] {
+        var children: CFArray?
+        guard AXUIElementCopyAttributeValues(element, kAXSelectedChildrenAttribute as CFString,
+                  0, selectionLimit + 1, &children) == .success,
+              let items = children as? [AXUIElement], items.count <= selectionLimit else { return [] }
+        var urls = [URL]()
+        for child in items {
+            guard ProcessInfo.processInfo.systemUptime < deadline else { return [] }
+            AXUIElementSetMessagingTimeout(child, 0.01)
+            guard let value = selectedFileURL(child, deadline: deadline) else { return [] }
+            urls.append(value)
+        }
+        return urls
+    }
+
+    static func read(pid: Int32, selection: inout [URL]?) -> FinderFocus {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.03)
         var focused: CFTypeRef?
@@ -494,11 +567,14 @@ enum FinderFocusReader {
                                     identifier: string(element, kAXIdentifierAttribute))
             if contentRoles.contains(role) || role == kAXScrollAreaRole {
                 node.description = string(element, kAXDescriptionAttribute)
-                var selection: CFArray?
-                // One selected child, never the complete file collection.
+                var sample: CFArray?
+                if selection != nil, contentRoles.contains(role), selection?.isEmpty == true {
+                    selection = selectedURLs(element, deadline: deadline)
+                }
+                // One selected child is enough to classify focus.
                 if contentRoles.contains(role),
-                   AXUIElementCopyAttributeValues(element, kAXSelectedChildrenAttribute as CFString, 0, 1, &selection) == .success,
-                   let selected = (selection as? [AXUIElement])?.first {
+                   AXUIElementCopyAttributeValues(element, kAXSelectedChildrenAttribute as CFString, 0, 1, &sample) == .success,
+                   let selected = (sample as? [AXUIElement])?.first {
                     AXUIElementSetMessagingTimeout(selected, 0.01)
                     var url: CFTypeRef?
                     if AXUIElementCopyAttributeValue(selected, kAXURLAttribute as CFString, &url) == .success,

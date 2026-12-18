@@ -18,15 +18,16 @@ public enum KeyboardEventTapCoverage {
     }
 
     public static func isVerified(_ entries: [CGEventTapInformation], processID: pid_t,
-                                  tapPoint: CGEventTapLocation = .cgAnnotatedSessionEventTap) -> Bool {
+                                  tapPoint: CGEventTapLocation = .cgAnnotatedSessionEventTap,
+                                  requiredMask: CGEventMask = requiredEvents) -> Bool {
         let relevant = entries.filter {
             $0.tappingProcess == processID && $0.tapPoint == tapPoint &&
-            $0.options == .defaultTap && $0.enabled && $0.eventsOfInterest & requiredEvents != 0
+            $0.options == .defaultTap && $0.enabled && $0.eventsOfInterest & requiredMask != 0
         }
         // WindowServer can retain disabled predecessors during replacement. They
         // cannot receive input and must not reject an enabled, complete new tap.
-        // Every enabled sibling must still have the full keyboard mask.
-        return !relevant.isEmpty && relevant.allSatisfy { includesKeyboardEvents($0.eventsOfInterest) }
+        // Every enabled sibling must still have the full requested mask.
+        return !relevant.isEmpty && relevant.allSatisfy { $0.eventsOfInterest & requiredMask == requiredMask }
     }
 
     /// CGGetEventTapList fills at most the supplied capacity and reports only the
@@ -43,7 +44,8 @@ public enum KeyboardEventTapCoverage {
     }
 
     public static func currentProcessIsVerified(tap: CFMachPort,
-                                                tapPoint: CGEventTapLocation = .cgAnnotatedSessionEventTap) -> Bool {
+                                                tapPoint: CGEventTapLocation = .cgAnnotatedSessionEventTap,
+                                                requiredMask: CGEventMask = requiredEvents) -> Bool {
         // A ready sibling must never stand in for the caller's disabled tap.
         guard CFMachPortIsValid(tap), CGEvent.tapIsEnabled(tap: tap) else { return false }
         // Two bounded queries only when creating a tap; no polling or input reads.
@@ -62,12 +64,12 @@ public enum KeyboardEventTapCoverage {
             return false
         }
         let snapshot = Array(entries.prefix(Int(count)))
-        let verified = isVerified(snapshot, processID: getpid(), tapPoint: tapPoint)
+        let verified = isVerified(snapshot, processID: getpid(), tapPoint: tapPoint, requiredMask: requiredMask)
         if !verified {
             let own = snapshot.filter { $0.tappingProcess == getpid() }.prefix(4).map {
                 "id=\($0.eventTapID),point=\($0.tapPoint.rawValue),options=\($0.options.rawValue),mask=\(String($0.eventsOfInterest, radix: 16)),enabled=\($0.enabled)"
             }.joined(separator: ";")
-            logger.log("Keyboard tap verification failed: AX=\(AXIsProcessTrusted()), listen=\(CGPreflightListenEventAccess()), post=\(CGPreflightPostEventAccess()), registryCount=\(count), own=[\(own)]")
+            logger.log("Tap verification failed: point=\(tapPoint.rawValue), mask=\(requiredMask), AX=\(AXIsProcessTrusted()), listen=\(CGPreflightListenEventAccess()), post=\(CGPreflightPostEventAccess()), registryCount=\(count), own=[\(own)]")
         }
         return verified
     }

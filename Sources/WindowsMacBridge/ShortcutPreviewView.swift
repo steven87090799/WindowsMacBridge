@@ -32,6 +32,7 @@ struct ShortcutPreviewView: View {
     var body: some View {
         Form {
             Section("快捷鍵規則預覽") {
+                Text("模擬一般模式規則。進階 HID、指定鍵盤與混合配置的 App 動作可能受限。").font(.caption)
                 Text("先選 App 與預覽模式，查看啟用後的預期輸出。此頁使用合成按鍵計算，不會輸出按鍵或儲存 App 規則。")
                     .foregroundStyle(.secondary)
                 HStack {

@@ -83,6 +83,8 @@ public struct EngineStatus: Equatable, Sendable {
     public var processed: UInt64 = 0
     public var translated: UInt64 = 0
     public var maxMicroseconds: Double = 0
+    public var pointerMaxMicroseconds: Double = 0
+    public var suppressedReleases: UInt64 = 0
     public var diagnostics: [DiagnosticRecord] = []
     public init() {}
 }
@@ -104,7 +106,21 @@ private final class EngineMailbox: @unchecked Sendable {
 /// @unchecked Sendable is confined here: mutable event state belongs exclusively to run().
 /// Only mailbox methods are callable across threads. No actor hops or I/O inside callback.
 public final class InputEngine: @unchecked Sendable {
-    static let eventMask = KeyboardEventTapCoverage.requiredEvents | MouseSelectionRewriter.events
+    // WindowServer resolves Control-click before annotated delivery. Keep the
+    // entire pointer gesture at session entry. Keyboard routing still needs
+    // the annotated recipient and must never consume an early pointer event.
+    enum TapKind {
+        case keyboard, pointer
+        var location: CGEventTapLocation {
+            self == .pointer ? .cgSessionEventTap : .cgAnnotatedSessionEventTap
+        }
+        var mask: CGEventMask {
+            self == .pointer ? MouseSelectionRewriter.events : KeyboardEventTapCoverage.requiredEvents
+        }
+        var placement: CGEventTapPlacement {
+            self == .pointer ? .headInsertEventTap : .tailAppendEventTap
+        }
+    }
     private let mailbox = EngineMailbox()
     private var configuration = EngineConfiguration()
     private var revision: UInt64 = .max
@@ -120,6 +136,8 @@ public final class InputEngine: @unchecked Sendable {
     private var status = EngineStatus()
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
+    private var pointerTap: CFMachPort?
+    private var pointerSource: CFRunLoopSource?
     private var maintenanceSource: CFRunLoopSource?
     private var inputAuthorizationCheckRequested = false
     private var lastTrust = false
@@ -139,13 +157,26 @@ public final class InputEngine: @unchecked Sendable {
     private var policyGeneration: UInt64 = 0
     private var expiryTimer: Timer?
     private var expiryDeadline: Double?
-    /// Key edges wake tick() after the callback. Permission reads (AX, Input
+    /// Sample ordinary local edges after the callback. Permission reads (AX, Input
     /// Monitoring, posting) on that path run at most once per interval; every
     /// configuration change, host maintenance and tap-disable event forces one.
     /// Secure Input is still checked on every event in the callback itself.
     static let keyEdgeAuthorizationInterval = 1.0
     private var lastAuthorizationCheck = -Double.infinity
     private var keyEdgeWake = false
+    private var lastCounterTick = -Double.infinity
+    private var diagnosticDelivery: Timer?
+    private var recentRecipients = [(Int32, Double)](repeating: (0, 0), count: 16)
+    private var nextRecipient = 0
+
+    private func requestRecipient(_ pid: Int32, keyboard: Bool) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard pid > 0, !recentRecipients.contains(where: { $0.0 == pid && now - $0.1 < 0.5 }),
+              recipientInbox.observe(pid, isKeyboard: keyboard) else { return }
+        recentRecipients[nextRecipient] = (pid, now)
+        nextRecipient = (nextRecipient + 1) % recentRecipients.count
+        notifyActivity()
+    }
     private var activityHandler: (@MainActor @Sendable () -> Void)?
     private let activityMailbox = DeferredSignalMailbox()
     /// Fixed ring of recently reported synthetic producers. An append-only list
@@ -176,6 +207,7 @@ public final class InputEngine: @unchecked Sendable {
         let marker = EventRewriter.generatedEventMarker
         self.marker = marker; actions = ShortcutActionDispatcher(marker: marker)
         // Compile every table before an event callback can run.
+        _ = RuleEngine.finder
         _ = RuleEngine.browserCommandAlt; _ = RuleEngine.finderCommandAlt; _ = RuleEngine.finderExtras
         _ = RuleEngine.textNavigation; _ = RuleEngine.system; _ = RuleEngine.systemExtras
     }
@@ -190,6 +222,7 @@ public final class InputEngine: @unchecked Sendable {
     public func update(_ configuration: EngineConfiguration) {
         mailbox.lock.lock()
         let previous = mailbox.configuration
+        guard previous != configuration else { mailbox.lock.unlock(); return }
         let cancel = previous.context != configuration.context || previous.enabled != configuration.enabled ||
             previous.generation != configuration.generation ||
             previous.sessionActive != configuration.sessionActive || previous.keyboardScope != configuration.keyboardScope ||
@@ -203,7 +236,7 @@ public final class InputEngine: @unchecked Sendable {
             previous.winTaskViewEnabled != configuration.winTaskViewEnabled ||
             previous.restartToken != configuration.restartToken || previous.physicalBackend != configuration.physicalBackend
         mailbox.configuration = configuration; mailbox.revision &+= 1
-        mailbox.authorizationCheckRequested = true
+        if cancel || previous.runtimePolicy != configuration.runtimePolicy { mailbox.authorizationCheckRequested = true }
         mailbox.lock.unlock()
         if cancel { actions.cancelPending() }
         else if previous.deviceInputs != configuration.deviceInputs { actions.cancelLocalPending() }
@@ -266,6 +299,7 @@ public final class InputEngine: @unchecked Sendable {
         mailbox.lock.lock(); let stopping = mailbox.stopping; mailbox.lock.unlock()
         if !stopping { CFRunLoopRun() }
         expiryTimer?.invalidate(); expiryTimer = nil
+        diagnosticDelivery?.invalidate(); diagnosticDelivery = nil
         queueReleases(); deliverReleases()
         mailbox.lock.lock()
         mailbox.runLoop = nil; mailbox.maintenanceSource = nil
@@ -288,7 +322,11 @@ public final class InputEngine: @unchecked Sendable {
         let pointerSourcesChanged = configuration.inputRouting.producers != next.inputRouting.producers
         let deliveryChanged = configuration.destinationSemantics != next.destinationSemantics
         let preserveModifiers = next.preservesModifiers(from: configuration)
-        if pointerSourcesChanged || deviceChanged { mouseSelection.invalidate() }
+        if deviceChanged {
+            mouseSelection.invalidate()
+        } else if pointerSourcesChanged {
+            mouseSelection.reconcileSources(from: configuration.inputRouting, to: next.inputRouting)
+        }
         if configuration.context != next.context { deliveryContext = nil }
         configuration = next
 
@@ -298,7 +336,7 @@ public final class InputEngine: @unchecked Sendable {
         if deliveryChanged { needsRecreation = true; attemptedStart = false }
         if deviceChanged {
             processor.drainTranslatedReleases { key, flags, pid in
-                guard releaseCount < releases.count else { return }
+                guard releaseCount < releases.count else { status.suppressedReleases &+= 1; return }
                 releases[releaseCount] = (key, flags, pid); releaseCount += 1
             }
             processor.invalidate()
@@ -324,16 +362,16 @@ public final class InputEngine: @unchecked Sendable {
     private func queueReleases(invalidateRemote: Bool = true, invalidateMouse: Bool = true) {
         if invalidateMouse { mouseSelection.invalidate() }
         appSwitch.drain { key, flags, pid in
-            guard releaseCount < releases.count else { return }
+            guard releaseCount < releases.count else { status.suppressedReleases &+= 1; return }
             releases[releaseCount] = (key, flags, pid); releaseCount += 1
         }
         processor.drainTranslatedReleases { key, flags, pid in
-            guard releaseCount < releases.count else { return }
+            guard releaseCount < releases.count else { status.suppressedReleases &+= 1; return }
             releases[releaseCount] = (key, flags, pid); releaseCount += 1
         }
         if invalidateRemote {
             remote.invalidate { key, flags, pid in
-                guard releaseCount < releases.count else { return }
+                guard releaseCount < releases.count else { status.suppressedReleases &+= 1; return }
                 releases[releaseCount] = (key, flags, pid); releaseCount += 1
             }
         }
@@ -341,6 +379,7 @@ public final class InputEngine: @unchecked Sendable {
     private func deliverReleases() {
         guard releaseCount > 0 else { return }
         let allowed = configuration.sessionActive && !IsSecureEventInputEnabled() && CGPreflightPostEventAccess()
+        if !allowed { status.suppressedReleases &+= UInt64(releaseCount) }
         for i in 0..<releaseCount {
             if allowed, let (key, flags, pid) = releases[i] {
                 if key == 54 || key == 55 {
@@ -394,7 +433,7 @@ public final class InputEngine: @unchecked Sendable {
         sourcePolicy.printScreen = configuration.printScreenBehavior; sourcePolicy.generation = configuration.generation
         remote.update(configuration.inputRouting, configuration: sourcePolicy,
                       preservingModifiersOnAppChange: preservingModifiersOnAppChange) { key, flags, pid in
-            guard releaseCount < releases.count else { return }
+            guard releaseCount < releases.count else { status.suppressedReleases &+= 1; return }
             releases[releaseCount] = (key, flags, pid); releaseCount += 1
         }
         _ = actions.update(context: configuration.context,
@@ -418,6 +457,7 @@ public final class InputEngine: @unchecked Sendable {
         if needsRecreation { destroyTap(); needsRecreation = false }
 
         let now = ProcessInfo.processInfo.systemUptime
+        lastCounterTick = now
         let keyEdgeOnly = keyEdgeWake; keyEdgeWake = false
         if Self.authorizationCheckDue(requested: requested || tap == nil, keyEdgeOnly: keyEdgeOnly, now: now, last: lastAuthorizationCheck) {
             lastAuthorizationCheck = now
@@ -427,7 +467,7 @@ public final class InputEngine: @unchecked Sendable {
             status.secureInput = IsSecureEventInputEnabled()
         }
         remote.expire(at: ProcessInfo.processInfo.systemUptime) { key, flags, pid in
-            guard releaseCount < releases.count else { return }
+            guard releaseCount < releases.count else { status.suppressedReleases &+= 1; return }
             releases[releaseCount] = (key, flags, pid); releaseCount += 1
         }
         if status.accessibility != lastTrust || status.postAccess != lastPostAccess || status.listenAccess != lastListenAccess || status.secureInput != lastSecure ||
@@ -460,7 +500,8 @@ public final class InputEngine: @unchecked Sendable {
             !status.secureInput && processor.isAwaitingNeutral && hardwareIsNeutral() {
             processor.reconcileNeutralHardware()
         }
-        status.tapActive = tap.map { CGEvent.tapIsEnabled(tap: $0) } ?? false
+        status.tapActive = tap.map { CGEvent.tapIsEnabled(tap: $0) } == true &&
+            pointerTap.map { CGEvent.tapIsEnabled(tap: $0) } == true
         status.awaitingNeutral = processor.isAwaitingNeutral
         status.processed = processor.processedCount &+ remote.processedCount
         status.translated = processor.translatedCount &+ remote.translatedCount
@@ -486,6 +527,7 @@ public final class InputEngine: @unchecked Sendable {
     static func requiresHostWake(previous: EngineStatus, next: EngineStatus, everyChange: Bool) -> Bool {
         if everyChange { return previous != next }
         var before = previous, after = next
+        before.pointerMaxMicroseconds = 0; after.pointerMaxMicroseconds = 0
         before.processed = 0; before.translated = 0; before.maxMicroseconds = 0
         after.processed = 0; after.translated = 0; after.maxMicroseconds = 0
         return before != after
@@ -522,42 +564,68 @@ public final class InputEngine: @unchecked Sendable {
     }
 
     private func createTap() {
-        let mask = Self.eventMask
-        let callback: CGEventTapCallBack = { _, type, event, userInfo in
+        let keyboardCallback: CGEventTapCallBack = { _, type, event, userInfo in
             guard let userInfo else { return Unmanaged.passUnretained(event) }
             let engine = Unmanaged<InputEngine>.fromOpaque(userInfo).takeUnretainedValue()
-            return engine.handle(type, event: event)
+            return engine.handle(type, event: event, kind: .keyboard)
         }
-        // Recipient evidence is available at annotated delivery. System shortcuts
-        // use a narrow native-session emitter after this destination check.
-        guard let created = CGEvent.tapCreate(tap: .cgAnnotatedSessionEventTap, place: .tailAppendEventTap,
-                                              options: .defaultTap, eventsOfInterest: CGEventMask(mask),
-                                              callback: callback, userInfo: Unmanaged.passUnretained(self).toOpaque()),
-              let runSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, created, 0) else {
+        let pointerCallback: CGEventTapCallBack = { _, type, event, userInfo in
+            guard let userInfo else { return Unmanaged.passUnretained(event) }
+            let engine = Unmanaged<InputEngine>.fromOpaque(userInfo).takeUnretainedValue()
+            return engine.handle(type, event: event, kind: .pointer)
+        }
+        guard let keyboard = installTap(.keyboard, callback: keyboardCallback) else {
             tapAuthorizationFault = true
             status.fault = "鍵盤事件尚未就緒；請確認輔助功能與輸入監控。"
             return
         }
-        tap = created; source = runSource
-        CFRunLoopAddSource(CFRunLoopGetCurrent(), runSource, .commonModes)
-        CGEvent.tapEnable(tap: created, enable: true)
-        guard KeyboardEventTapCoverage.currentProcessIsVerified(tap: created) else {
+        (tap, source) = keyboard
+        guard let pointer = installTap(.pointer, callback: pointerCallback) else {
             destroyTap()
             tapAuthorizationFault = true
-            status.fault = "鍵盤事件尚未就緒；請確認輔助功能與輸入監控。"
+            status.fault = "滑鼠事件尚未就緒；請確認輔助功能與輸入監控後重啟引擎。"
             return
         }
+        (pointerTap, pointerSource) = pointer
         processor.invalidate()
+    }
+
+    private func installTap(_ kind: TapKind, callback: CGEventTapCallBack) -> (CFMachPort, CFRunLoopSource)? {
+        guard let port = CGEvent.tapCreate(tap: kind.location, place: kind.placement, options: .defaultTap,
+            eventsOfInterest: kind.mask, callback: callback, userInfo: Unmanaged.passUnretained(self).toOpaque())
+        else { return nil }
+        guard let runSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0) else {
+            CFMachPortInvalidate(port)
+            return nil
+        }
+        CFRunLoopAddSource(CFRunLoopGetCurrent(), runSource, .commonModes)
+        CGEvent.tapEnable(tap: port, enable: true)
+        guard KeyboardEventTapCoverage.currentProcessIsVerified(tap: port, tapPoint: kind.location,
+                                                                 requiredMask: kind.mask) else {
+            CFRunLoopRemoveSource(CFRunLoopGetCurrent(), runSource, .commonModes)
+            CFMachPortInvalidate(port)
+            return nil
+        }
+        return (port, runSource)
     }
 
     private func destroyTap() {
         mouseSelection.invalidate()
         if let tap { CGEvent.tapEnable(tap: tap, enable: false); CFMachPortInvalidate(tap) }
         if let source { CFRunLoopRemoveSource(CFRunLoopGetCurrent(), source, .commonModes) }
+        if let pointerTap { CGEvent.tapEnable(tap: pointerTap, enable: false); CFMachPortInvalidate(pointerTap) }
+        if let pointerSource { CFRunLoopRemoveSource(CFRunLoopGetCurrent(), pointerSource, .commonModes) }
+        pointerTap = nil; pointerSource = nil
         tap = nil; source = nil
     }
 
-    private func handle(_ type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+    private func handle(_ type: CGEventType, event: CGEvent, kind: TapKind) -> Unmanaged<CGEvent>? {
+        let entered = DispatchTime.now().uptimeNanoseconds
+        defer {
+            let duration = Double(DispatchTime.now().uptimeNanoseconds - entered) / 1000
+            if kind == .pointer { status.pointerMaxMicroseconds = max(status.pointerMaxMicroseconds, duration) }
+            else { status.maxMicroseconds = max(status.maxMicroseconds, duration) }
+        }
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             inputAuthorizationCheckRequested = true
             queueReleases(); requestInputTick()
@@ -565,8 +633,10 @@ public final class InputEngine: @unchecked Sendable {
             actionEpoch &+= 1
             if configuration.enabled && configuration.sessionActive && status.accessibility &&
                 !status.secureInput && !status.emergencyPaused && status.fault == nil &&
-                recovery.mayRetry(at: ProcessInfo.processInfo.systemUptime), let tap {
-                CGEvent.tapEnable(tap: tap, enable: true)
+                recovery.mayRetry(at: ProcessInfo.processInfo.systemUptime),
+                let disabled = kind == .pointer ? pointerTap : tap {
+                CGEvent.tapEnable(tap: disabled, enable: true)
+                if !CGEvent.tapIsEnabled(tap: disabled) { status.fault = "事件攔截恢復失敗；請重啟引擎。" }
             } else {
                 status.fault = "Event Tap 已停用；請放開按鍵後重新啟動。"
             }
@@ -591,7 +661,7 @@ public final class InputEngine: @unchecked Sendable {
                                            stateID: event.getIntegerValueField(.eventSourceStateID),
                                            ownEvent: event.getIntegerValueField(.eventSourceUnixProcessID) == Int64(getpid()))
         let origin = configuration.inputRouting.classify(evidence, physicalBackend: configuration.physicalBackend)
-        let isMouse = MouseSelectionRewriter.handles(type)
+        let isMouse = kind == .pointer
         if Self.shouldObserveProducer(evidence, origin: origin, routing: configuration.inputRouting,
                                       isKeyboard: !isMouse, recentlyReported: observedProducers, now: ProcessInfo.processInfo.systemUptime),
            producerInbox.observe(evidence.processID, isKeyboard: !isMouse) {
@@ -606,6 +676,10 @@ public final class InputEngine: @unchecked Sendable {
         if isMouse {
             let active = configuration.enabled && configuration.hostAllowsTranslation && status.fault == nil &&
                 !status.emergencyPaused && !processor.manualPassThrough
+            if active, type == .leftMouseDown, recipient > 0, recipient != configuration.context.processID,
+               configuration.recipients[recipient] == nil {
+                requestRecipient(recipient, keyboard: false)
+            }
             mouseSelection.apply(to: event, origin: origin, configuration: configuration, active: active)
             return Unmanaged.passUnretained(event)
         }
@@ -629,7 +703,15 @@ public final class InputEngine: @unchecked Sendable {
                     "synchronized=\(traceSynchronized)->\(processor.modifiers.synchronized) result=\(traceResult)"
                 appendDiagnostic(rule: "input-shortcut", application: (deliveryContext ?? configuration.context).bundleID,
                     microseconds: Double(DispatchTime.now().uptimeNanoseconds - traceStart) / 1000, detail: detail)
-                requestInputTick()
+                if diagnosticDelivery == nil {
+                    let timer = Timer(timeInterval: 0.1, repeats: false) { [weak self] _ in
+                        self?.diagnosticDelivery = nil
+                        self?.keyEdgeWake = true
+                        self?.requestInputTick()
+                    }
+                    diagnosticDelivery = timer
+                    RunLoop.current.add(timer, forMode: .common)
+                }
             }
         }
         if type == .keyDown, recipient > 0, origin != .bridgeOutput,
@@ -651,7 +733,18 @@ public final class InputEngine: @unchecked Sendable {
             return Unmanaged.passUnretained(event)
         }
         traceResult = "recipient-filter"
-        defer { keyEdgeWake = true; requestInputTick() } // Coalesced work after callback, no recurring poll.
+        // Keep release, remote expiry and neutral transitions immediate. Ordinary
+        // local counters can wait until the next sampled edge or explicit pull.
+        defer {
+            let now = ProcessInfo.processInfo.systemUptime
+            if incoming || releaseCount > 0 || processor.isAwaitingNeutral || status.awaitingNeutral ||
+                (configuration.nativeMappingAwaitingNeutral && type != .keyDown) ||
+                now - lastCounterTick >= (configuration.diagnostics ? 0.1 : 0.25) ||
+                now - lastAuthorizationCheck >= Self.keyEdgeAuthorizationInterval {
+                keyEdgeWake = true
+                requestInputTick()
+            }
+        }
         let start = DispatchTime.now().uptimeNanoseconds
         let side = Self.side(key)
         // flagsChanged describes state, not a toggle. UC's virtual HID services
@@ -677,7 +770,7 @@ public final class InputEngine: @unchecked Sendable {
             // key-down cannot borrow the foreground App's rules.
             if phase == .down && resolved == nil { return Unmanaged.passUnretained(event) }
             if resolved?.clipboardOnly == true {
-                recipientInbox.observe(recipient); notifyActivity()
+                requestRecipient(recipient, keyboard: true)
             }
             if let context = resolved,
                context != (deliveryContext ?? configuration.context) {
@@ -769,8 +862,6 @@ public final class InputEngine: @unchecked Sendable {
                     microseconds: Double(DispatchTime.now().uptimeNanoseconds - start) / 1000)
             }
         }
-        let elapsed = Double(DispatchTime.now().uptimeNanoseconds - start) / 1000
-        status.maxMicroseconds = max(status.maxMicroseconds, elapsed)
         return result
     }
 

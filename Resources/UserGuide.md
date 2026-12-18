@@ -19,9 +19,9 @@
 
 | 項目 | 新安裝預設／操作 |
 |---|---|
-| Windows 模式總開關 | 開；統一控制 Windows 快捷鍵、Fn／Ctrl 交換、Finder 加強與截圖自動複製。關閉時暫停這些功能、保留子項設定。快捷鍵含複製、貼上、復原、儲存、分頁與文字導覽；Alt+Tab 使用 macOS 原生切換器。唯音守護與登入啟動各自獨立。 |
+| Windows 模式總開關 | 開；統一控制 Windows 快捷鍵、Fn／Ctrl 交換、Finder 加強與截圖自動複製。關閉時暫停這些功能、保留子項設定。快捷鍵含複製、貼上、復原、儲存、分頁與文字導覽；Alt+Tab 使用 macOS 原生 App 切換器，同一 App 的多個視窗合併顯示。唯音守護與登入啟動各自獨立。 |
 | MacBook 鍵盤模式 | 關。開啟後使用一般模式與 Finder 檔案操作加強，交換本機內建 Fn／Globe 與左 Ctrl。切換前放開所有按鍵。 |
-| Finder 檔案操作加強 | 開；Ctrl+X→切資料夾→Ctrl+V 移動、F2 改名、Delete 垃圾桶。Shift+Delete 交由 Finder 原生「立即刪除」確認視窗決定，舊版明確停用永久刪除的設定保留。文字編輯／未知焦點不會盲刪；讀不到 Finder 焦點時 Ctrl+V 只做一般貼上，不搬移檔案。無需 Finder 擴充。 |
+| Finder 檔案操作加強 | 開；Ctrl+X→切資料夾→Ctrl+V 移動、F2 改名、Delete 垃圾桶。Shift+Delete 交由 Finder 原生「立即刪除」確認視窗決定，舊版明確停用永久刪除的設定保留。文字編輯／未知焦點不會盲刪；只有核對 Finder 的選取網址和剪貼簿項目一致才能移動。缺少網址、超過 128 項或來源不明時只做一般貼上。比對在記憶體完成，網址不寫入日誌。無需 Finder 擴充。 |
 | Windows 快捷截圖 | 開；Shift+Option+S／PrintScreen 框選，Command+PrintScreen 當前視窗，Option+PrintScreen 全螢幕存檔＋複製。⌘⇧3／⌘⇧4 使用相同取消／自動複製流程。 |
 | Windows Win 鍵 | 固定為 Option ⌥；Command ⌘ 對應 Windows Alt。新安裝與舊版 Command 設定都使用這個對應。 |
 | 開機自動啟動 | 使用系統原生登入項目，只有明確切換才註冊／移除；不因截圖開關而自動申請。 |
@@ -36,7 +36,7 @@ Finder 的 Ctrl+Home／End 在文字欄位移到內容開頭／結尾，加入 S
 
 ## Ctrl＋左鍵多選
 
-Windows 模式開啟時，本機的 Ctrl＋滑鼠左鍵轉成 Mac 的 Command＋左鍵，可在 Finder 或支援此操作的檔案清單逐一加入／取消選取。Ctrl＋Shift＋左鍵保留 Shift。在 Finder 開始拖曳後，Ctrl＋拖曳改為 Option 的複製語意，Ctrl＋Shift＋拖曳改為 Option＋Command 的建立替身語意，沿用到放開滑鼠；先放 Ctrl 也不會變成強制移動或留下合成的 Command 按鍵。一般右鍵不變；Windows 模式關閉或暫停時恢復原生 Ctrl＋點擊。
+Windows 模式開啟時，本機的 Ctrl＋滑鼠左鍵轉成 Mac 的 Command＋左鍵，可在「照片」、Finder 或支援此操作的檔案清單逐一加入／取消選取。Ctrl＋Shift＋左鍵保留 Shift。在 Finder 開始拖曳後，Ctrl＋拖曳改為 Option 的複製語意，Ctrl＋Shift＋拖曳改為 Option＋Command 的建立替身語意，沿用到放開滑鼠；先放 Ctrl 也不會變成強制移動或留下合成的 Command 按鍵。一般右鍵不變；Windows 模式關閉或暫停時恢復原生 Ctrl＋點擊。
 
 Windows 透過 Google 遠端桌面控制這台 Mac 時，在**接收端 Mac** 安裝新版並開啟 Windows 模式，即可轉換已辨識 Google host 傳來的 Ctrl＋左鍵。Apple 螢幕共享的已驗證接收來源也適用。未知來源的第一下可能原樣通過，請放開後重試；已傳成 Command 的點擊保持原樣。遠端來源手動選「原生 Mac 按鍵」或「已轉成 Mac 快捷鍵」時不改寫滑鼠。
 
@@ -85,7 +85,7 @@ UC 與 Remote 不是相同來源契約，來源 PID／目標 App 可能缺失；
 
 第一次明確擷取才可能提出螢幕錄製要求；到「隱私權與安全性 → 螢幕與系統音訊錄製 → WindowsMacBridge」開啟。AX 無法替代這項授權。一般權限頁直接列出螢幕錄製入口，截圖失敗也會在一般設定顯示原因。
 
-一般截圖使用 App 私有暫存 PNG，完成擷取後先寫入 public.png 剪貼簿，再產生自製縮圖，不等原生浮動縮圖消失或存檔。320×248 預覽顯示「截圖已複製」與貼上提示；圖片最長邊 720 像素。macOS 26+ 且建置 SDK 支援時使用 Liquid Glass，舊版使用毛玻璃。一般顯示 5 秒，滑鼠移入時保留，移出後重新計時；點圖後在目前螢幕中央開啟圖片預覽並取得焦點，可縮放或按 Ctrl+C 複製圖片，關閉預覽不清除剪貼簿。
+一般截圖使用 App 私有暫存 PNG，完成擷取後先寫入 public.png 剪貼簿，再產生自製縮圖，不等原生浮動縮圖消失或存檔。目前的 320×220 點預覽顯示「已複製」和「可貼上 · 點圖放大」；圖片最長邊 720 像素。macOS 26+ 且建置 SDK 支援時使用 Liquid Glass，舊版使用毛玻璃。一般顯示 5 秒，滑鼠移入時保留，移出後重新計時；點圖後在目前螢幕中央開啟圖片預覽並取得焦點，可縮放或按 Ctrl+C 複製圖片，關閉預覽不清除剪貼簿。
 
 預覽消失或圖片視窗關閉後清除自己的暫存原圖。只有 Win+PrintScreen 明確保存全螢幕 PNG 到桌面，必要時由 macOS 要求該資料夾存取；已存檔的圖片不隨縮圖消失刪除。App 不監看整個桌面或掃描舊圖，不改系統截圖偏好。需要原生標記與分享時使用 ⌘⇧5；本 App 功能開啟時的 ⌘⇧3／4 使用自製預覽，關閉後恢復系統原生行為。
 

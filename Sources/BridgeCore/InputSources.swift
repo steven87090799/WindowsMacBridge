@@ -100,6 +100,10 @@ public struct RemoteProducer: Equatable, Sendable {
         self.transport = transport; self.confidence = confidence; self.semantics = semantics
         self.independentFlags = independentFlags; self.kind = kind; self.work = work
     }
+    /// Keyboard and pointer events must agree on automatic source eligibility.
+    public var allowsAutomaticWindowsRules: Bool {
+        confidence == .known && (transport == .googleRemoteDesktop || transport == .vnc)
+    }
     public static func == (a: Self, b: Self) -> Bool {
         a.processID == b.processID && a.identity == b.identity && a.session == b.session && a.revision == b.revision &&
         a.transport == b.transport && a.confidence == b.confidence && a.semantics == b.semantics &&

@@ -9,14 +9,11 @@ final class FinderSync: FIFinderSync {
         super.init()
         DistributedNotificationCenter.default().addObserver(self, selector: #selector(modeChanged(_:)),
             name: FinderModeChannel.current.stateName, object: nil)
-        requestMode()
         FIFinderSyncController.default().directoryURLs = []
     }
     deinit { DistributedNotificationCenter.default().removeObserver(self) }
-    override func beginObservingDirectory(at url: URL) { requestMode() }
 
     override func menu(for menuKind: FIMenuKind) -> NSMenu? {
-        requestMode()
         guard finderEnabled, menuKind != .toolbarItemMenu else { return nil }
         let menu = NSMenu(title: "WindowsMacBridge")
         menu.autoenablesItems = false
@@ -55,10 +52,6 @@ final class FinderSync: FIFinderSync {
 
     private var finderEnabled: Bool {
         modeEnabled && NSWorkspace.shared.runningApplications.contains { $0.bundleIdentifier == "local.WindowsMacBridge" }
-    }
-    private func requestMode() {
-        DistributedNotificationCenter.default().postNotificationName(FinderModeChannel.current.requestName,
-            object: FinderModeChannel.requestObject, userInfo: nil, deliverImmediately: true)
     }
     @objc private func modeChanged(_ notification: Notification) {
         guard let value = FinderModeChannel.enabled(from: notification.object) else { return }

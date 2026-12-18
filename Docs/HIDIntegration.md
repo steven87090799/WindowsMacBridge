@@ -51,7 +51,7 @@ callback 不查 NSWorkspace、AX、JSON、檔案或網路；只讀已編譯 poli
 
 #4 對應 builtIn 或 keyboard VID1452/PID834；#5–10 依保存的 Win 鍵位置及 MacBook Fn／Ctrl 開關配置：只有標記為內建且開關啟用的服務交換 Fn／左 Ctrl，Win=Command 才交換接管裝置的 Option／Command。#13–60 及 Finder／文字／Alt+F4／Win+R/I/Tab 開關由版本 4 的 背景模式 IPC 傳入。規則根據實體 Win／Alt 位置及已選的 Fn／Ctrl 模式匹配，輸出不再匹配，避免複雜規則遞迴。每個 active shortcut 綁定來源裝置與 modifier contributor；只在該 shortcut active 時消耗輸出，key-up 後恢復仍按住的實體 modifier。新 chord 與旧輸出不相容時先釋放舊輸出，不混合 Command／Option。兩種 Win 配置下，實體 Alt+Tab 均輸出原生 Command+Tab 並持有 Command 至 Alt 放開。Fn 使用 Apple top-case report，不偽裝成 CGEvent modifier。
 
-#61–76 經固定 action IPC 到現有 Finder dispatcher；沒有 clipboard payload 進背景模式。#77 預設關閉，只在獨立開關、Finder 增強與本機 Finder 情境同時成立時轉換 consumer brightness increment 0x6f；其他支援 consumer/top-case/vendor/desktop usage 保持各自 report。#11 左 Option+L 是 HID keyboard chord，#12/#78 是固定系統 App 動作。
+#61–76 中需要 App 授權的 Finder 動作由接收端確認。背景服務不讀取剪貼簿，也不代為執行高風險檔案動作。#77 亮度鍵轉 Enter 已暫停提供，沒有可操作的獨立開關，送往後端的設定固定為關閉。其他支援 consumer/top-case/vendor/desktop usage 保持各自 report。#11 左 Option+L 是 HID keyboard chord，#12/#78 是固定系統 App 動作。
 
 Remote／VM／Game／Disabled 與未支援來源直接交回原生實體 HID，避免破壞 Client 的獨占／指定裝置輸入。這時不在原生流攔截右 Option+P／緊急熱鍵，改用 Menu Bar；不同於原始 #1 的全情境攔截。返回本機需 neutral 後才接管。
 

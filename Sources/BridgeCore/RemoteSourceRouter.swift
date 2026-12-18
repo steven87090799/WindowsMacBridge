@@ -117,7 +117,7 @@ public struct RemoteSourceRouter: Sendable {
             // occupy a translation stream or infer Windows clipboard shortcuts.
             if universalControl {
                 guard configuration.enabled && configuration.universalControlEnabled else { return .init() }
-            } else if producer.semantics == .automatic && !Self.allowsAutomaticWindowsRules(producer) {
+            } else if producer.semantics == .automatic && !producer.allowsAutomaticWindowsRules {
                 return .init()
             }
         }
@@ -199,17 +199,13 @@ public struct RemoteSourceRouter: Sendable {
         }
         return .init(decision, validity: .init(producer: producer, frame: slots[index]!.frame))
     }
-    private static func allowsAutomaticWindowsRules(_ producer: RemoteProducer) -> Bool {
-        producer.confidence == .known &&
-            (producer.transport == .googleRemoteDesktop || producer.transport == .vnc)
-    }
     private func allowsTranslation(_ event: KeyboardEvent, from producer: RemoteProducer) -> Bool {
         switch producer.semantics {
         case .windows: return true
         case .macOS, .alreadyTranslated:
             return ClipboardShortcutPolicy.isClipboardInput(key: event.keyCode, modifiers: event.modifiers)
         case .automatic:
-            guard Self.allowsAutomaticWindowsRules(producer) else { return false }
+            guard producer.allowsAutomaticWindowsRules else { return false }
             // These Google-host chords have no native Mac shortcut meaning. Keep
             // ordinary Command shortcuts (and all Apple VNC Command input) native.
             let googleWindowsOnly = producer.transport == .googleRemoteDesktop &&

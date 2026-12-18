@@ -35,18 +35,24 @@ public final class BoundedDiagnosticLogger: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         return .init(pendingLines: count, pendingBytes: bytes, dropped: dropped)
     }
-    private func pop() -> String? {
+    private func pop() -> [String]? {
         lock.lock(); defer { lock.unlock() }
         guard count > 0 else { scheduled = false; return nil }
-        let line = entries[readIndex]!
-        entries[readIndex] = nil; readIndex = (readIndex + 1) % entries.count
-        count -= 1; bytes -= line.utf8.count
-        return line
+        var batch = [String]()
+        while count > 0 {
+            let line = entries[readIndex]!
+            entries[readIndex] = nil
+            readIndex = (readIndex + 1) % entries.count
+            count -= 1
+            bytes -= line.utf8.count
+            batch.append(line)
+        }
+        return batch
     }
     private func drain() {
         let formatter = ISO8601DateFormatter()
-        while let line = pop() {
-            if let sink { sink(line); continue }
+        while let batch = pop() {
+            if let sink { batch.forEach(sink); continue }
             autoreleasepool {
                 do {
                     let manager = FileManager.default
@@ -56,7 +62,8 @@ public final class BoundedDiagnosticLogger: @unchecked Sendable {
                         let previous = url.appendingPathExtension("1")
                         try? manager.removeItem(at: previous); try manager.moveItem(at: url, to: previous)
                     }
-                    let data = Data("[\(formatter.string(from: Date()))] \(line)\n".utf8)
+                    let timestamp = formatter.string(from: Date())
+                    let data = Data(batch.map { "[\(timestamp)] \($0)\n" }.joined().utf8)
                     if !manager.fileExists(atPath: url.path) {
                         manager.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600])
                     }

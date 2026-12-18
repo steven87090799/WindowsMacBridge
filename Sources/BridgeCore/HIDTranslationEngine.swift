@@ -72,6 +72,7 @@ public struct HIDTranslationEngine: Sendable {
     public private(set) var lastRuleID: String?
     public init() {
         _ = RuleEngine.windows; _ = RuleEngine.clipboard; _ = RuleEngine.terminalClipboard
+        _ = RuleEngine.finder; _ = RuleEngine.finderExtras
         _ = RuleEngine.finderCommandAlt; _ = RuleEngine.browserCommandAlt; _ = RuleEngine.system; _ = RuleEngine.systemExtras
         _ = RuleEngine.textNavigation; _ = HIDKeyMap.usage; WindowsShortcutExtensions.prepare()
     }

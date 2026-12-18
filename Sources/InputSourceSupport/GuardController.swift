@@ -68,7 +68,11 @@ final class GuardController {
 
     private var automaticCorrectionTimestamps: [Date] = []
     private var correctionCooldownUntil: Date?
-    private var detectionPause = AppSettings.detectionPause
+    private let preferences: UserDefaults
+    let metrics: DiagnosticMetrics
+    private let log: (String) -> Void
+    private var detectionPause: GuardDetectionPause
+    private var debounce: Int { min(1200, max(200, preferences.integer(forKey: AppSettings.debounceKey))) }
     private var pauseRecoveryWork: DispatchWorkItem?
     private var pauseGeneration = 0
     private var lastObservedIdentifier: String?
@@ -80,16 +84,22 @@ final class GuardController {
     init(inputSources: any InputSourceProviding = InputSourceManager(),
          selectionStore: GuardSelectionStore = GuardSelectionStore(defaults: .standard),
          isEnabled: Bool = AppSettings.guardEnabled,
+         preferences: UserDefaults = .standard, metrics: DiagnosticMetrics = .shared,
+         log: @escaping (String) -> Void = FileLogger.shared.log,
          secureInputEnabled: @escaping () -> Bool = { IsSecureEventInputEnabled() },
          secureRecoveryDelays: [Double] = Configuration.secureInputPollDelaysSeconds.map(Double.init)) {
         self.secureRecoveryDelays = secureRecoveryDelays.isEmpty ? [2] : secureRecoveryDelays
+        self.preferences = preferences
+        self.metrics = metrics
+        self.log = log
+        self.detectionPause = AppSettings.detectionPause(in: preferences)
         self.inputSources = inputSources
         self.selectionStore = selectionStore
         self.secureInputEnabled = secureInputEnabled
         machine = GuardStateMachine(
             isEnabled: isEnabled,
             desired: selectionStore.desired,
-            debounceMilliseconds: AppSettings.debounceMilliseconds,
+            debounceMilliseconds: min(1200, max(200, preferences.integer(forKey: AppSettings.debounceKey))),
             maximumSelectionAttempts: Configuration.maximumSelectionAttempts
         )
     }
@@ -122,14 +132,14 @@ final class GuardController {
             targetSource != nil && !sourceDiffersFromDesired(currentIdentifier)
     }
 
-    var statusText: String {
+    var statusText: String { statusText(currentIdentifier: inputSources.currentIdentifier) }
+    func statusText(currentIdentifier: String?) -> String {
         if isEnvironmentSuspended { return "◌ 系統待機中" }
         if !isEnabled { return "○ 輸入法守護已關閉" }
         if isDetectionPaused { return "◌ 自動偵測已暫停" }
         if isCorrectionCoolingDown { return "◌ 偵測到輸入源衝突，暫時冷卻" }
         if targetSource == nil { return desired == .vChewing ? "⚠ 找不到唯音-繁" : "⚠ 找不到 ABC" }
 
-        let currentIdentifier = inputSources.currentSource().identifier
         if sourceDiffersFromDesired(currentIdentifier) {
             let name = desired == .vChewing ? "唯音繁體" : "ABC"
             if isSecureInputEnabled { return "◌ 等待切換\(name)（安全輸入中）" }
@@ -184,13 +194,13 @@ final class GuardController {
         isStarted = true
         prepareForLaunch()
 
-        FileLogger.shared.log("Guard started; target: \(desired.rawValue)")
+        self.log("Guard started; target: \(desired.rawValue)")
         installTISObservers()
         _ = inputSources.rediscover(); discoveryStale = false
         lastObservedIdentifier = inputSources.currentIdentifier
         schedulePauseRecovery()
         startupRetryCount = 0
-        scheduleStartupReconciliation(after: AppSettings.startupDelayMilliseconds)
+        scheduleStartupReconciliation(after: min(5000, max(0, preferences.integer(forKey: AppSettings.startupDelayKey))))
         onStateChange?()
     }
 
@@ -222,7 +232,7 @@ final class GuardController {
         automaticCorrectionTimestamps.removeAll()
         correctionCooldownUntil = nil
 
-        FileLogger.shared.log("Guard stopped")
+        self.log("Guard stopped")
     }
 
     func invalidateHostWork() {
@@ -240,8 +250,8 @@ final class GuardController {
     func request(_ source: DesiredInputSource) {
         machine.request(source)
         selectionStore.recordRequest(source)
-        machine.setDebounce(milliseconds: AppSettings.debounceMilliseconds)
-        FileLogger.shared.log("User requested \(source == .vChewing ? "vChewing Traditional" : "ABC")")
+        machine.setDebounce(milliseconds: debounce)
+        self.log("User requested \(source == .vChewing ? "vChewing Traditional" : "ABC")")
 
         cancelScheduledWork()
         stopSecureRecoveryTimer()
@@ -269,7 +279,7 @@ final class GuardController {
 
     func pauseDetection(_ duration: GuardPauseDuration, now: Date = Date()) {
         detectionPause = GuardDetectionPause(duration: duration, now: now)
-        AppSettings.setDetectionPause(detectionPause)
+        AppSettings.setDetectionPause(detectionPause, in: preferences)
         cancelScheduledWork()
         resetCorrectionCircuitBreaker()
         stopSecureRecoveryTimer()
@@ -278,16 +288,16 @@ final class GuardController {
         pendingSelectionWasAutomatic = false
         machine.selectionSucceeded()
         schedulePauseRecovery()
-        FileLogger.shared.log("Automatic detection paused: \(duration.title)")
+        self.log("Automatic detection paused: \(duration.title)")
         onStateChange?()
     }
 
     func resumeDetection() {
         detectionPause = GuardDetectionPause()
-        AppSettings.setDetectionPause(detectionPause)
+        AppSettings.setDetectionPause(detectionPause, in: preferences)
         pauseGeneration += 1
         pauseRecoveryWork?.cancel(); pauseRecoveryWork = nil
-        FileLogger.shared.log("Automatic detection resumed; target: \(desired.rawValue)")
+        self.log("Automatic detection resumed; target: \(desired.rawValue)")
         refreshAndReconcile(reason: "Detection resumed; reconciling guard target")
         onStateChange?()
     }
@@ -313,9 +323,9 @@ final class GuardController {
     }
 
     func setGuardEnabled(_ enabled: Bool) {
-        AppSettings.setGuardEnabled(enabled)
+        preferences.set(enabled, forKey: AppSettings.guardEnabledKey)
         machine.setEnabled(enabled)
-        FileLogger.shared.log("Guard \(enabled ? "resumed" : "paused")")
+        self.log("Guard \(enabled ? "resumed" : "paused")")
 
         cancelScheduledWork()
         stopSecureRecoveryTimer()
@@ -332,7 +342,7 @@ final class GuardController {
     }
 
     func debounceSettingChanged() {
-        machine.setDebounce(milliseconds: AppSettings.debounceMilliseconds)
+        machine.setDebounce(milliseconds: debounce)
         guard automaticReconciliationAllowed else { return }
 
         let currentIdentifier = inputSources.currentSource().identifier
@@ -343,7 +353,7 @@ final class GuardController {
     func refreshAndReconcile(reason: String, forceDiscovery: Bool = false) {
         guard !isEnvironmentSuspended else { return }
 
-        if isEnabled || forceDiscovery { FileLogger.shared.log(reason) }
+        if isEnabled || forceDiscovery { log(reason) }
         if isEnabled || forceDiscovery || discoveryStale {
             _ = inputSources.rediscover(); discoveryStale = false
         }
@@ -367,7 +377,7 @@ final class GuardController {
             InputSourceManager.observedSource(identifier: currentIdentifier, discovery: inputSources.discovery),
             isInternalSwitch: false
         )
-        handle(response)
+        handle(response, current: currentIdentifier)
         onStateChange?()
     }
 
@@ -396,7 +406,7 @@ final class GuardController {
             "Secure Input：\(isSecureInputEnabled ? "目前啟用" : "目前未啟用")",
             "切換衝突保護：\(cooldown)",
             "診斷計數器：",
-            DiagnosticMetrics.shared.summary(),
+            metrics.summary(),
             "登入時啟動：\(LoginItemManager.statusDescription)",
             "全域快捷鍵：\(AppSettings.hotkeyPreset.title)",
             "唯音候選：\(vCandidates.isEmpty ? "無" : "\n  \(vCandidates)")",
@@ -559,7 +569,11 @@ final class GuardController {
     private func handleEnabledSourcesChange() {
         guard isStarted, !isEnvironmentSuspended else { return }
 
-        FileLogger.shared.log("Enabled input sources changed; re-discovering")
+        guard isEnabled || pendingInternalSourceID != nil || pendingExplicitSelection != nil else {
+            discoveryStale = true
+            return
+        }
+        self.log("Enabled input sources changed; re-discovering")
         startupRetryCount = 0
         _ = inputSources.rediscover(); discoveryStale = false
 
@@ -582,29 +596,8 @@ final class GuardController {
             waitingForExplicitSelection: pendingExplicitSelection != nil, lastObserved: lastObservedIdentifier
         )
 
-        if decision == .ownSelectionConfirmed {
-            let wasAutomatic = pendingSelectionWasAutomatic
-            let restoredVChewing = currentIdentifier == inputSources.traditionalIdentifier
-            DiagnosticMetrics.shared.recordSelectionSuccess(
-                automatic: wasAutomatic,
-                restoredVChewing: restoredVChewing
-            )
-            pendingInternalSourceID = nil
-            pendingSelectionWasAutomatic = false
-            machine.selectionSucceeded()
-            lastObservedIdentifier = currentIdentifier
-            didReportRetryExhaustion = false
-            pendingExplicitSelection = nil
-            cancelReconciliationWork()
-            cancelVerificationWork()
-
-            if currentIdentifier == inputSources.traditionalIdentifier || currentIdentifier == inputSources.abcIdentifier {
-                FileLogger.shared.log("Guard's own TIS selection confirmed: \(currentIdentifier ?? "")")
-            }
-
-            if !isSecureInputEnabled {
-                stopSecureRecoveryTimer()
-            }
+        if decision == .ownSelectionConfirmed, let currentIdentifier {
+            completeSelection(currentIdentifier)
             onStateChange?()
             return
         }
@@ -612,12 +605,12 @@ final class GuardController {
         guard decision == .externalChange, let currentIdentifier else { return }
         let wasSelecting = pendingInternalSourceID != nil
         if currentIdentifier != lastObservedIdentifier {
-            FileLogger.shared.log("External input source changed: \(currentIdentifier); guard target: \(desired.rawValue)")
+            self.log("External input source changed: \(currentIdentifier); guard target: \(desired.rawValue)")
         }
         lastObservedIdentifier = currentIdentifier
         if wasSelecting {
-            FileLogger.shared.log("Input source changed before Guard's selection completed")
-            DiagnosticMetrics.shared.recordFailedSelection()
+            self.log("Input source changed before Guard's selection completed")
+            self.metrics.recordFailedSelection()
             pendingInternalSourceID = nil
             pendingSelectionWasAutomatic = false
             cancelVerificationWork()
@@ -639,20 +632,36 @@ final class GuardController {
             identifier: currentIdentifier,
             discovery: inputSources.discovery
         )
-        handle(machine.observeExternalSelection(observed))
+        handle(machine.observeExternalSelection(observed), current: currentIdentifier)
     }
 
-    private func handle(_ response: SourceChangeResponse) {
+    /// Notifications, rediscovery and verification can arrive in any order.
+    /// Only the first observation of our pending target owns a success.
+    private func completeSelection(_ identifier: String) {
+        let confirmed = pendingInternalSourceID == identifier
+        let automatic = pendingSelectionWasAutomatic
+        pendingInternalSourceID = nil
+        pendingSelectionWasAutomatic = false
+        pendingExplicitSelection = nil
+        lastObservedIdentifier = identifier
+        machine.selectionSucceeded()
+        didReportRetryExhaustion = false
+        cancelReconciliationWork()
+        cancelVerificationWork()
+        if !isSecureInputEnabled { stopSecureRecoveryTimer() }
+        if confirmed {
+            self.metrics.recordSelectionSuccess(automatic: automatic, restoredVChewing: identifier == inputSources.traditionalIdentifier)
+            self.log("Input source selection confirmed")
+        }
+    }
+
+    private func handle(_ response: SourceChangeResponse, current: String?) {
         switch response {
         case .ignored:
             cancelReconciliationWork()
 
         case .alreadySatisfied:
-            cancelReconciliationWork()
-            cancelVerificationWork()
-            stopSecureRecoveryTimer()
-            pendingExplicitSelection = nil
-            didReportRetryExhaustion = false
+            if let current { completeSelection(current) }
 
         case let .scheduleDebounce(milliseconds):
             didReportRetryExhaustion = false
@@ -684,12 +693,12 @@ final class GuardController {
             if startupRetryCount < Configuration.startupRetryDelaysMilliseconds.count {
                 let delay = Configuration.startupRetryDelaysMilliseconds[startupRetryCount]
                 startupRetryCount += 1
-                FileLogger.shared.log(
+                log(
                     "vChewing not ready; bounded discovery retry \(startupRetryCount)/\(Configuration.startupRetryDelaysMilliseconds.count) in \(delay)ms"
                 )
                 scheduleStartupReconciliation(after: delay)
             } else {
-                FileLogger.shared.log(
+                log(
                     "vChewing discovery retries exhausted; waiting for an input-source change or wake"
                 )
                 onIssue?(issueDescription ?? "找不到唯音-繁。")
@@ -751,7 +760,7 @@ final class GuardController {
         }
 
         guard let target = targetSource else {
-            FileLogger.shared.log("Cannot select desired source: \(issueDescription ?? "not installed")")
+            self.log("Cannot select desired source: \(issueDescription ?? "not installed")")
             onIssue?(issueDescription ?? "找不到目標輸入來源。")
             if !isExplicitUserRequest {
                 scheduleStartupReconciliation(after: 1_000)
@@ -761,7 +770,7 @@ final class GuardController {
         }
 
         guard target.isEnabled && target.isSelectable else {
-            FileLogger.shared.log("Cannot select disabled input source: \(target.summary)")
+            self.log("Cannot select disabled input source: \(target.summary)")
             onIssue?(issueDescription ?? "目標輸入來源未啟用。")
             onStateChange?()
             return
@@ -769,9 +778,7 @@ final class GuardController {
 
         let currentIdentifier = inputSources.currentSource().identifier
         if currentIdentifier == target.identifier {
-            machine.selectionSucceeded()
-            pendingExplicitSelection = nil
-            stopSecureRecoveryTimer()
+            completeSelection(target.identifier)
             onStateChange?()
             return
         }
@@ -781,8 +788,8 @@ final class GuardController {
                 pendingExplicitSelection = machine.desired
             }
             if !secureInputIsBlockingRecorded {
-                DiagnosticMetrics.shared.recordSecureInputWait()
-                FileLogger.shared.log("Secure Input is active; leaving the current source alone until it ends")
+                self.metrics.recordSecureInputWait()
+                self.log("Secure Input is active; leaving the current source alone until it ends")
                 secureInputIsBlockingRecorded = true
             }
             ensureSecureRecoveryTimer()
@@ -797,7 +804,7 @@ final class GuardController {
             attempt = nextAttempt
         } else {
             if !didReportRetryExhaustion {
-                FileLogger.shared.log("Input source selection retry limit reached; waiting for a new event or wake")
+                self.log("Input source selection retry limit reached; waiting for a new event or wake")
                 didReportRetryExhaustion = true
             }
             onStateChange?()
@@ -826,15 +833,15 @@ final class GuardController {
         let status = inputSources.select(target)
 
         if status == noErr {
-            FileLogger.shared.log(
+            log(
                 "TISSelectInputSource requested for \(target.identifier) (attempt \(attempt)/\(Configuration.maximumSelectionAttempts))"
             )
             scheduleVerification(for: target.identifier)
         } else {
-            DiagnosticMetrics.shared.recordFailedSelection()
+            self.metrics.recordFailedSelection()
             pendingInternalSourceID = nil
             pendingSelectionWasAutomatic = false
-            FileLogger.shared.log(
+            log(
                 "TISSelectInputSource failed for \(target.identifier), OSStatus \(status), attempt \(attempt)/\(Configuration.maximumSelectionAttempts)"
             )
 
@@ -846,7 +853,7 @@ final class GuardController {
                 }
                 deferAttemptsUntilSecureInputEnds()
                 if !secureInputIsBlockingRecorded {
-                    DiagnosticMetrics.shared.recordSecureInputWait()
+                    self.metrics.recordSecureInputWait()
                 }
                 secureInputIsBlockingRecorded = true
                 ensureSecureRecoveryTimer()
@@ -879,31 +886,19 @@ final class GuardController {
 
             let currentIdentifier = self.inputSources.currentSource().identifier
             if currentIdentifier == identifier {
-                let wasAutomatic = self.pendingSelectionWasAutomatic
-                let restoredVChewing = identifier == self.inputSources.traditionalIdentifier
-                DiagnosticMetrics.shared.recordSelectionSuccess(
-                    automatic: wasAutomatic,
-                    restoredVChewing: restoredVChewing
-                )
-                self.pendingInternalSourceID = nil
-                self.pendingSelectionWasAutomatic = false
-                self.machine.selectionSucceeded()
-                self.lastObservedIdentifier = currentIdentifier
-                self.pendingExplicitSelection = nil
-                self.didReportRetryExhaustion = false
-                FileLogger.shared.log("Input source selection verified: \(identifier)")
+                self.completeSelection(identifier)
                 self.onStateChange?()
             } else {
-                DiagnosticMetrics.shared.recordFailedSelection()
+                self.metrics.recordFailedSelection()
                 self.lastObservedIdentifier = currentIdentifier
                 self.pendingInternalSourceID = nil
                 self.pendingSelectionWasAutomatic = false
-                FileLogger.shared.log("Input source did not change after TIS selection: \(identifier)")
+                self.log("Input source did not change after TIS selection: \(identifier)")
 
                 if self.isSecureInputEnabled {
                     self.deferAttemptsUntilSecureInputEnds()
                     if !self.secureInputIsBlockingRecorded {
-                        DiagnosticMetrics.shared.recordSecureInputWait()
+                        self.metrics.recordSecureInputWait()
                     }
                     self.secureInputIsBlockingRecorded = true
                     self.ensureSecureRecoveryTimer()
@@ -925,13 +920,13 @@ final class GuardController {
         guard automaticReconciliationAllowed else { return }
         guard let delay = machine.delayBeforeNextAttempt() else {
             if !didReportRetryExhaustion {
-                FileLogger.shared.log("Input source selection retry limit reached; waiting for a new event or wake")
+                self.log("Input source selection retry limit reached; waiting for a new event or wake")
                 didReportRetryExhaustion = true
             }
             return
         }
 
-        FileLogger.shared.log("Scheduling input source retry after \(delay)ms")
+        self.log("Scheduling input source retry after \(delay)ms")
         scheduleReconciliation(after: delay)
     }
 
@@ -970,7 +965,7 @@ final class GuardController {
             // Bounded: one pass through the backoff schedule (~66 s), never a
             // standing 30 s poll for as long as Secure Input lasts.
             if self.secureRecoveryPollIndex >= self.secureRecoveryDelays.count {
-                FileLogger.shared.log("Secure Input still active; stopped waiting. Select the input source again when needed.")
+                self.log("Secure Input still active; stopped waiting. Select the input source again when needed.")
                 self.pendingExplicitSelection = nil
                 self.stopSecureRecoveryTimer()
                 self.onStateChange?()
@@ -1001,7 +996,7 @@ final class GuardController {
         stopSecureRecoveryTimer()
         secureInputIsBlockingRecorded = false
 
-        FileLogger.shared.log("Secure Input ended; re-discovering sources and restoring the desired input source")
+        self.log("Secure Input ended; re-discovering sources and restoring the desired input source")
         _ = inputSources.rediscover()
 
         if let explicitSelection {
@@ -1015,7 +1010,7 @@ final class GuardController {
             identifier: currentIdentifier,
             discovery: inputSources.discovery
         )
-        handle(machine.observe(observed, isInternalSwitch: false))
+        handle(machine.observe(observed, isInternalSwitch: false), current: currentIdentifier)
         onStateChange?()
     }
 
@@ -1044,7 +1039,7 @@ final class GuardController {
         guard automaticCorrectionTimestamps.count < Configuration.automaticCorrectionLimit else {
             let until = now.addingTimeInterval(Configuration.automaticCorrectionCooldown)
             correctionCooldownUntil = until
-            FileLogger.shared.log(
+            log(
                 "Automatic correction circuit breaker opened after \(Configuration.automaticCorrectionLimit) corrections in \(Int(Configuration.automaticCorrectionWindow)) seconds"
             )
             scheduleCorrectionCooldownRecovery(until: until)
@@ -1076,7 +1071,7 @@ final class GuardController {
             self.automaticCorrectionTimestamps.removeAll {
                 Date().timeIntervalSince($0) > Configuration.automaticCorrectionWindow
             }
-            FileLogger.shared.log("Automatic correction circuit breaker closed")
+            self.log("Automatic correction circuit breaker closed")
 
             if self.isEnabled {
                 self.refreshAndReconcile(reason: "Correction cooldown ended; re-checking input source")
@@ -1110,7 +1105,7 @@ final class GuardController {
 
         // Routine protected-App/Secure Input transitions are logged only when
         // the guard is in use; the log is not a per-App-switch activity trace.
-        if isEnabled { FileLogger.shared.log("Background work paused: \(logMessage)") }
+        if isEnabled { self.log("Background work paused: \(logMessage)") }
         cancelScheduledWork()
         cancelCorrectionCooldownWork()
         stopSecureRecoveryTimer()
@@ -1133,7 +1128,7 @@ final class GuardController {
 
         shouldReconcileAfterWake = false
         startupRetryCount = 0
-        if isEnabled { FileLogger.shared.log("Background work resumed: \(logMessage)") }
+        if isEnabled { self.log("Background work resumed: \(logMessage)") }
         refreshAndReconcile(reason: logMessage)
     }
 

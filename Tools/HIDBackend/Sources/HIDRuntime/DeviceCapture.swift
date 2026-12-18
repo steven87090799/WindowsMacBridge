@@ -28,6 +28,13 @@ final class DeviceCapture {
         let roles: [UInt32: HIDElementRole], neutralElements: [IOHIDElement]
         let hasPointing: Bool
         var seized = false, observed = false
+        var retry = CaptureRetry()
+        var retryWork: DispatchWorkItem?
+        func resetAttempts() {
+            retryWork?.cancel()
+            retryWork = nil
+            retry = CaptureRetry()
+        }
         init(_ hid: IOHIDDevice, id: UInt64, builtIn: Bool, apple834: Bool, elements: [IOHIDElement], identity: String, product: String) {
             self.hid = hid; self.id = id; self.builtIn = builtIn; self.apple834 = apple834; self.elements = elements
             self.identity = identity; self.product = String(decoding: product.utf8.prefix(240), as: UTF8.self)
@@ -113,6 +120,7 @@ final class DeviceCapture {
         controllerUID = uid
         let preserveModifiers = next.preservesModifiers(from: config)
         if next.restartToken != currentRestart {
+            for d in devices { d.resetAttempts() }
             currentRestart = next.restartToken; execute(lifecycle.restart()); engine.restart(); failClosed = false; fault = ""
             neutralAborts = 0
         }
@@ -238,6 +246,7 @@ final class DeviceCapture {
         let device = devices[i]
         let ownedPointing = device.seized && device.hasPointing
         if ownedPointing { flushPointing() }
+        device.resetAttempts()
         devices.remove(at: i); engine.disconnect(device.id)
         pointing.disconnect(device.id)
         if device.seized || device.observed { IOHIDDeviceClose(hid, device.seized ? IOOptionBits(kIOHIDOptionsTypeSeizeDevice) : 0) }
@@ -284,7 +293,7 @@ final class DeviceCapture {
                 } else {
                     let success = opened && neutralAfterSeize
                     execute(lifecycle.captureCompleted(success: success))
-                    if success { neutralAborts = 0 }
+                    if success { neutralAborts = 0; for d in devices where d.seized { d.resetAttempts() } }
                     else { fault = "裝置擷取失敗；已釋放，請放開所有按鍵後重啟引擎。" }
                 }
             }
@@ -312,6 +321,17 @@ final class DeviceCapture {
         failClosed = true; fault = message
         execute(lifecycle.stop()); scheduleTick()
     }
+    private func retryCapture(_ device: Device) {
+        guard let delay = device.retry.nextDelay() else { return }
+        let work = DispatchWorkItem { [weak self, weak device] in
+            guard let self, let device else { return }
+            device.retryWork = nil
+            self.scheduleTick()
+        }
+        device.retryWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
     private func tick() {
         let now = ProcessInfo.processInfo.systemUptime
         let session = refreshConsoleSession()
@@ -343,18 +363,26 @@ final class DeviceCapture {
         // Observation begins only after explicit enabled policy and permission. Never opens unrelated devices.
         if valid && status.driverReady && lifecycle.phase != .faulted {
             for device in devices where selected(device) && captureReady(device) && !device.observed && !device.seized {
+                guard device.retryWork == nil, !device.retry.exhausted else { continue }
                 device.observed = IOHIDDeviceOpen(device.hid, 0) == kIOReturnSuccess
+                if !device.observed { retryCapture(device) }
             }
             // A new/reenabled keyboard waits for its own neutral state. Do not stop another
             // keyboard's active Ctrl chord merely because this device's preference changed.
             if lifecycle.phase == .capturing {
                 for d in devices where selected(d) && captureReady(d) && d.observed && !d.seized && neutral(d) {
+                    guard d.retryWork == nil, !d.retry.exhausted else { continue }
                     IOHIDDeviceClose(d.hid, 0); d.observed = false
                     if IOHIDDeviceOpen(d.hid, IOOptionBits(kIOHIDOptionsTypeSeizeDevice)) == kIOReturnSuccess {
                         d.seized = true
                         if !neutral(d) {
                             IOHIDDeviceClose(d.hid, IOOptionBits(kIOHIDOptionsTypeSeizeDevice)); d.seized = false
                         }
+                    }
+                    if d.seized { d.resetAttempts() }
+                    else {
+                        d.observed = IOHIDDeviceOpen(d.hid, 0) == kIOReturnSuccess
+                        retryCapture(d)
                     }
                 }
             }
@@ -394,7 +422,11 @@ final class DeviceCapture {
         else if !status.driverReady { status.state = "等待 VirtualHID Driver；不擷取鍵盤" }
         else if devices.isEmpty { status.state = "找不到支援的目標鍵盤服務" }
         else if targets.isEmpty { status.state = "已辨識鍵盤均為 Native Mac／不在指定範圍" }
-        else { status.state = String(describing: lifecycle.phase) }
+        else if let failed = readyTargets.first(where: { !$0.seized && $0.retry.exhausted }) {
+            status.state = "\(failed.product) 接管失敗，請重啟引擎。已接管 \(status.capturedDevices) 台。"
+        } else if let waiting = readyTargets.first(where: { !$0.seized }) {
+            status.state = "\(waiting.product) 等待放鍵或重試。已接管 \(status.capturedDevices) 台。"
+        } else { status.state = String(describing: lifecycle.phase) }
         if status != publishedStatus {
             publishedStatus = status; onStatus?(status, config.generation)
         }
@@ -418,7 +450,11 @@ final class DeviceCapture {
         defer { maxMicroseconds = max(maxMicroseconds, Double(DispatchTime.now().uptimeNanoseconds - started) / 1000) }
         let element = IOHIDValueGetElement(value), hid = IOHIDElementGetDevice(IOHIDValueGetElement(value))
         guard let device = devices.first(where: { $0.hid == hid }) else { return }
-        if device.observed && !device.seized { tick(); return }
+        if device.observed && !device.seized {
+            let role = device.roles[IOHIDElementGetCookie(element)]
+            if result != kIOReturnSuccess || role == .key || role == .button { scheduleTick() }
+            return
+        }
         guard device.seized else { return }
         defer { scheduleHeldSafety() }
         guard result == kIOReturnSuccess, let role = device.roles[IOHIDElementGetCookie(element)], IOHIDValueGetLength(value) <= 8 else {
@@ -462,6 +498,7 @@ final class DeviceCapture {
             pointingFlushQueued = true
             CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) { [weak self] in
                 guard let self else { return }; self.pointingFlushQueued = false; self.flushPointing()
+                self.scheduleHeldSafety()
             }
         }
     }

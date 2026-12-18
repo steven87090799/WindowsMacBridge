@@ -88,9 +88,10 @@ private final class ClipboardDeadlineClock: @unchecked Sendable {
         let dispatcher = ShortcutActionDispatcher(marker: 1, authorization: { _ in true }, clock: { clock.read() },
             keyEmitter: { key, flags, _ in
                 output.append(flags)
-                if key == 8 { board.declareTypes([.fileURL], owner: nil) }
+                if key == 8 { board.declareTypes([.fileURL], owner: nil); board.setString("file:///wmb-private-test-fixture", forType: .fileURL) }
                 return true
-            }, finderPasteboard: { board }, finderFocus: { _ in await focus.read() })
+            }, finderPasteboard: { board }, finderFocus: { _ in await focus.read() },
+            finderSelection: { [URL(fileURLWithPath: "/wmb-private-test-fixture")] })
         dispatcher.update(context: context, enabled: true, finderEnabled: true)
         #expect(dispatcher.submit(.finder(.cut), context: context))
         for _ in 0..<500 { if await focus.ready { break }; try await Task.sleep(for: .milliseconds(2)) }
@@ -115,7 +116,8 @@ private final class ClipboardDeadlineClock: @unchecked Sendable {
         defer { board.releaseGlobally() }
         let dispatcher = ShortcutActionDispatcher(marker: 1, authorization: { _ in true }, clock: { 0 },
             keyEmitter: { _, flags, _ in output.append(flags); return true },
-            finderPasteboard: { board }, finderFocus: { _ in await focus.read() })
+            finderPasteboard: { board }, finderFocus: { _ in await focus.read() },
+            finderSelection: { [URL(fileURLWithPath: "/wmb-private-test-fixture")] })
         dispatcher.update(context: context, enabled: true, finderEnabled: true)
         #expect(dispatcher.submit(.finder(.cut), context: context))
         for _ in 0..<500 { if await focus.ready { break }; try await Task.sleep(for: .milliseconds(2)) }
@@ -131,6 +133,58 @@ private final class ClipboardDeadlineClock: @unchecked Sendable {
         #expect(output == [.command])
     }
 
+    @Test(arguments: [[], ["/different"], ["/one", "/two"], ["/one", "/one"]])
+    func foreignOrIncompleteClipboardCannotMove(selection: [String]) async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        var output: [Modifiers] = []
+        let dispatcher = ShortcutActionDispatcher(marker: 1, authorization: { _ in true }, clock: { 0 },
+            keyEmitter: { key, flags, _ in
+                output.append(flags)
+                if key == 8 {
+                    board.declareTypes([.fileURL], owner: nil)
+                    board.setString("file:///one", forType: .fileURL)
+                }
+                return true
+            }, finderPasteboard: { board }, finderFocus: { _ in .files },
+            finderSelection: { selection.map { URL(fileURLWithPath: $0) } })
+        dispatcher.update(context: context, enabled: true, finderEnabled: true)
+        #expect(dispatcher.submit(.finder(.cut), context: context))
+        try await wait(dispatcher)
+        #expect(!dispatcher.hasPendingFinderCut)
+        #expect(dispatcher.submit(.finder(.paste), context: context))
+        try await wait(dispatcher)
+        #expect(output == [.command, .command])
+    }
+
+    @Test func multipleURLsMustMatchExactlyRegardlessOfOrder() async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        var output: [Modifiers] = []
+        let dispatcher = ShortcutActionDispatcher(marker: 1, authorization: { _ in true }, clock: { 0 },
+            keyEmitter: { key, flags, _ in
+                output.append(flags)
+                if key == 8 {
+                    board.clearContents()
+                    let items = ["/two", "/one"].map { path in
+                        let item = NSPasteboardItem()
+                        item.setString(URL(fileURLWithPath: path).absoluteString, forType: .fileURL)
+                        return item
+                    }
+                    #expect(board.writeObjects(items))
+                }
+                return true
+            }, finderPasteboard: { board }, finderFocus: { _ in .files },
+            finderSelection: { [URL(fileURLWithPath: "/one"), URL(fileURLWithPath: "/two")] })
+        dispatcher.update(context: context, enabled: true, finderEnabled: true)
+        #expect(dispatcher.submit(.finder(.cut), context: context))
+        try await wait(dispatcher)
+        #expect(dispatcher.hasPendingFinderCut)
+        #expect(dispatcher.submit(.finder(.paste), context: context))
+        try await wait(dispatcher)
+        #expect(output == [.command, [.command, .option]])
+    }
+
     @Test(arguments: [FinderFocus.files, .folder])
     func acknowledgedFileCutMovesOnceAndLaterPasteCopiesNormally(focus: FinderFocus) async throws {
         var output: [(UInt16, Modifiers)] = []
@@ -140,11 +194,11 @@ private final class ClipboardDeadlineClock: @unchecked Sendable {
             keyEmitter: { key, flags, _ in
                 output.append((key, flags))
                 if key == 8 {
-                    board.declareTypes([.fileURL], owner: nil)
-                    board.setString("file:///wmb-private-test-fixture", forType: .fileURL)
+                    board.declareTypes([.fileURL], owner: nil); board.setString("file:///wmb-private-test-fixture", forType: .fileURL)
                 }
                 return true
-            }, finderPasteboard: { board }, finderFocus: { _ in focus })
+            }, finderPasteboard: { board }, finderFocus: { _ in focus },
+            finderSelection: { [URL(fileURLWithPath: "/wmb-private-test-fixture")] })
         dispatcher.update(context: context, enabled: true, finderEnabled: true)
         #expect(dispatcher.submit(.finder(.cut), context: context))
         try await wait(dispatcher)
@@ -167,9 +221,10 @@ private final class ClipboardDeadlineClock: @unchecked Sendable {
         let dispatcher = ShortcutActionDispatcher(marker: 1, authorization: { _ in true }, clock: { 0 },
             keyEmitter: { key, flags, _ in
                 output.append(flags)
-                if key == 8 { board.declareTypes([.fileURL], owner: nil) }
+                if key == 8 { board.declareTypes([.fileURL], owner: nil); board.setString("file:///wmb-private-test-fixture", forType: .fileURL) }
                 return true
-            }, finderPasteboard: { board }, finderFocus: { _ in await focus.read() })
+            }, finderPasteboard: { board }, finderFocus: { _ in await focus.read() },
+            finderSelection: { [URL(fileURLWithPath: "/wmb-private-test-fixture")] })
         dispatcher.update(context: context, enabled: true, finderEnabled: true)
         #expect(dispatcher.submit(.finder(.cut), context: context))
         try await wait(dispatcher)
@@ -190,11 +245,12 @@ private final class ClipboardDeadlineClock: @unchecked Sendable {
             keyEmitter: { key, flags, _ in
                 output.append(flags)
                 if key == 8 {
-                    board.declareTypes([.fileURL], owner: nil)
+                    board.declareTypes([.fileURL], owner: nil); board.setString("file:///wmb-private-test-fixture", forType: .fileURL)
                     clock.expire()
                 }
                 return true
-            }, finderPasteboard: { board }, finderFocus: { _ in .files })
+            }, finderPasteboard: { board }, finderFocus: { _ in .files },
+            finderSelection: { [URL(fileURLWithPath: "/wmb-private-test-fixture")] })
         dispatcher.update(context: context, enabled: true, finderEnabled: true)
         #expect(dispatcher.submit(.finder(.cut), context: context))
         for _ in 0..<500 where output.isEmpty { try await Task.sleep(for: .milliseconds(2)) }
@@ -214,7 +270,8 @@ private final class ClipboardDeadlineClock: @unchecked Sendable {
         var emitted = false
         let dispatcher = ShortcutActionDispatcher(marker: 1, authorization: { _ in true }, clock: { 0 },
             keyEmitter: { _, _, _ in emitted = true; return false },
-            finderPasteboard: { board }, finderFocus: { _ in .files })
+            finderPasteboard: { board }, finderFocus: { _ in .files },
+            finderSelection: { [URL(fileURLWithPath: "/wmb-private-test-fixture")] })
         dispatcher.update(context: context, enabled: true, finderEnabled: true)
         #expect(dispatcher.submit(.finder(.cut), context: context))
         if cancelled { dispatcher.cancelPending(disable: true) }
@@ -233,9 +290,10 @@ private final class ClipboardDeadlineClock: @unchecked Sendable {
         let dispatcher = ShortcutActionDispatcher(marker: 1, authorization: { _ in true }, clock: { 0 },
             keyEmitter: { key, flags, _ in
                 output.append(flags)
-                if key == 8 { board.declareTypes([.fileURL], owner: nil) }
+                if key == 8 { board.declareTypes([.fileURL], owner: nil); board.setString("file:///wmb-private-test-fixture", forType: .fileURL) }
                 return true
-            }, finderPasteboard: { board }, finderFocus: { _ in .files })
+            }, finderPasteboard: { board }, finderFocus: { _ in .files },
+            finderSelection: { [URL(fileURLWithPath: "/wmb-private-test-fixture")] })
         dispatcher.update(context: context, enabled: true, finderEnabled: true)
         func pasteAfterCut(from cutter: SourceWorkToken?, by paster: SourceWorkToken?,
                            after change: () -> Void = {}) async throws {

@@ -246,6 +246,10 @@ public struct RemoteSourceStatus: Equatable, Identifiable, Sendable {
         }
         publish()
     }
+    public func applicationLaunched(_ pid: Int32, path: String?) {
+        guard active, pid > 0, let path, RemoteAdapterCatalog.discoveryCandidate(path) else { return }
+        maintain(observations: [.init(processID: pid, isKeyboard: false)])
+    }
     public func discover() { guard active else { return }; discoveryRequested = true; maintain([]) }
     public func maintain(_ observedPIDs: [Int32]) {
         maintain(observations: observedPIDs.map { .init(processID: $0, isKeyboard: true) })
@@ -269,11 +273,12 @@ public struct RemoteSourceStatus: Equatable, Identifiable, Sendable {
         if changed { publish() }
         guard !resolving, !pending.isEmpty || discoveryRequested else { return }
         let requested = pending; pending.removeAll(); let discover = discoveryRequested; discoveryRequested = false
+        let known = Set(entries.map { $0.identity.pid })
         let jobEpoch = epoch; resolving = true
         Task { [weak self] in
             let result = await Task.detached(priority: .utility) {
                 var ids = [Int32]()
-                for pid in requested.map(\.processID) + (discover ? RemoteProcessResolver.discover() : []) where !ids.contains(pid) {
+                for pid in requested.map(\.processID) + (discover ? RemoteProcessResolver.discover() : []) where !known.contains(pid) && !ids.contains(pid) {
                     ids.append(pid); if ids.count == 32 { break }
                 }
                 return ids.compactMap { RemoteProcessResolver.identity($0) }

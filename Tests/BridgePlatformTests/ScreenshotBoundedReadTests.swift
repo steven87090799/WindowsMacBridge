@@ -41,7 +41,8 @@ private func footprint() -> UInt64 {
     let result = withUnsafeMutablePointer(to: &info) {
         $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count) }
     }
-    return result == KERN_SUCCESS ? info.phys_footprint : 0
+    #expect(result == KERN_SUCCESS && info.phys_footprint > 0)
+    return info.phys_footprint
 }
 
 struct ScreenshotBoundedReadTests {
@@ -131,10 +132,20 @@ struct ScreenshotBoundedReadTests {
         // footprint rises until the quarantine is full even without a leak. Fill
         // it first; a per-capture leak still grows past the bound afterwards.
         let warmUp = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "__asan_init") == nil ? 3 : 40
-        for _ in 0..<warmUp { autoreleasepool { _ = ScreenshotImagePreparation.prepareResult(at: url) } }   // warm caches
+        func checkImage() throws {
+            try autoreleasepool {
+                let image = try ScreenshotImagePreparation.prepareResult(at: url).get()
+                try #require(image.png.starts(with: [137, 80, 78, 71, 13, 10, 26, 10]))
+                let rep = try #require(NSBitmapImageRep(data: image.png))
+                #expect(rep.pixelsWide == 2048 && rep.pixelsHigh == 1536)
+            }
+        }
+        for _ in 0..<warmUp { try checkImage() }
         let before = footprint()
-        for _ in 0..<60 { autoreleasepool { _ = ScreenshotImagePreparation.prepareResult(at: url) } }
-        #expect(footprint() < before + 128 * 1024 * 1024, "transient buffers must be released per capture")
+        for _ in 0..<6 {
+            for _ in 0..<10 { try checkImage() }
+            #expect(footprint() < before + 128 * 1024 * 1024, "transient buffers must be released per capture")
+        }
     }
 }
 
