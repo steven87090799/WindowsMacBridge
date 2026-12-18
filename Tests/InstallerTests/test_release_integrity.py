@@ -24,6 +24,20 @@ class ReleaseIntegrityTests(unittest.TestCase):
             self.assertIn("/" + entry["revision"] + "/", entry["source"])
             self.assertEqual(entry["sha256"], hashlib.sha256((folder / name).read_bytes()).hexdigest())
 
+    def test_first_publish_creates_missing_single_app_parent(self):
+        with tempfile.TemporaryDirectory() as root:
+            stage = Path(root) / "stage"
+            stage.mkdir()
+            archive = stage / "fixture.zip"
+            archive.write_bytes(b"fixture")
+            ready = stage / "ready"
+            (ready / "Fixture.app").mkdir(parents=True)
+            output = Path(root) / "SingleApp" / "Fixture"
+            final = Path(root) / archive.name
+            publisher.publish(archive, final, ready, output)
+            self.assertTrue((output / "Fixture.app").is_dir())
+            self.assertEqual(final.read_bytes(), b"fixture")
+
     def test_publish_failure_leaves_no_partial_output(self):
         with tempfile.TemporaryDirectory() as root:
             stage = Path(root) / "stage"

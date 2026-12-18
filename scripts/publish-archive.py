@@ -20,6 +20,7 @@ def publish(staged, final, ready=None, output=None):
     moved = False
     try:
         if ready:
+            output.parent.mkdir(parents=True, exist_ok=True)
             os.rename(ready, output)
             moved = True
         os.link(staged, final)
