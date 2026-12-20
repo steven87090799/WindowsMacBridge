@@ -206,9 +206,11 @@ struct SettingsView: View {
                     }
                     LabeledContent("Windows Win 鍵", value: "Option ⌥")
                     explanation("Option 對應 Windows 的 Win 鍵，Command 對應 Alt。Win+E／R／I／Tab 使用 Option；舊版 Command 設定會自動更新。")
-                    Toggle("Win+R 開啟 Spotlight", isOn: Binding(get: { controller.settings.winRunEnabled }, set: controller.setWinRunEnabled))
-                    Toggle("Win+I 開啟系統設定", isOn: Binding(get: { controller.settings.winSettingsEnabled }, set: controller.setWinSettingsEnabled))
-                    Toggle("Win+Tab 顯示所有視窗", isOn: Binding(get: { controller.settings.winTaskViewEnabled }, set: controller.setWinTaskViewEnabled))
+                    // Keep explicit setters. Swift 6.2 can crash in IRGen when a
+                    // main-actor method is passed directly to Binding<Bool>.
+                    Toggle("Win+R 開啟 Spotlight", isOn: Binding(get: { controller.settings.winRunEnabled }, set: { controller.setWinRunEnabled($0) }))
+                    Toggle("Win+I 開啟系統設定", isOn: Binding(get: { controller.settings.winSettingsEnabled }, set: { controller.setWinSettingsEnabled($0) }))
+                    Toggle("Win+Tab 顯示所有視窗", isOn: Binding(get: { controller.settings.winTaskViewEnabled }, set: { controller.setWinTaskViewEnabled($0) }))
                     explanation("這三個選項預設關閉。開啟時會取代相應的 Option 組合，遠端 Windows 和虛擬機模式仍保留原鍵。")
                 }
                 .disabled(!controller.settings.enabled)
