@@ -286,11 +286,18 @@ import IOKit.hid
             }
         }
         for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
+            let isExit = name == NSWorkspace.didTerminateApplicationNotification
             observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
-                guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
-                let pid = app.processIdentifier
+                let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                let pid = app?.processIdentifier ?? -1
                 MainActor.assumeIsolated {
-                    guard let self, self.running, pid > 0 else { return }
+                    guard let self, self.running else { return }
+                    guard pid > 0 else {
+                        if isExit && self.recipientIndex.reviewAfterUnknownExit(recheck: self.liveRecipient) {
+                            self.publish()
+                        }
+                        return
+                    }
                     // Resolve the current occupant, never trust an old termination for a reused PID.
                     if let live = NSRunningApplication(processIdentifier: pid), !live.isTerminated {
                         self.updateRecipient(pid, with: self.applicationContext(live))

@@ -21,38 +21,60 @@ extension NSRunningApplication: RunningApplicationInfo {}
 @MainActor public struct RecipientContextIndex {
     public private(set) var entries: [Int32: ApplicationContext]
     private var review: [Int32] = []
-    private var recentArrival: Int32?
-    private var survivedOnce: Int32?
+    // This ring schedules a later check, not eviction. An app that remains
+    // alive stays in entries even after its PID leaves the ring.
+    private var arrivals = [Int32](repeating: 0, count: 64)
+    private var nextArrival = 0
     public init(_ entries: [Int32: ApplicationContext] = [:]) { self.entries = entries }
 
     @discardableResult private mutating func refresh(_ pid: Int32,
                                                      using recheck: (Int32) -> ApplicationContext?) -> Bool {
         guard entries[pid] != nil else { return false }
-        let live = recheck(pid)
-        entries[pid] = live?.processID == pid ? live : nil
-        return entries[pid] != nil
+        let candidate = recheck(pid)
+        let live = candidate?.processID == pid ? candidate : nil
+        // entries is also held by the input thread. Avoid a dictionary copy
+        // when a lifecycle check just confirms the existing occupant.
+        if live != entries[pid] { entries[pid] = live }
+        return live != nil
+    }
+
+    /// An exit notification may have lost its PID. Revisit a few known
+    /// recipients instead of deleting an unverified identity or polling.
+    @discardableResult public mutating func reviewAfterUnknownExit(
+        recheck: (Int32) -> ApplicationContext?
+    ) -> Bool {
+        sweep(limit: 3, skipping: 0, and: 0, recheck: recheck)
+    }
+
+    @discardableResult private mutating func sweep(limit: Int, skipping first: Int32,
+        and second: Int32, recheck: (Int32) -> ApplicationContext?) -> Bool {
+        if review.isEmpty { review = Array(entries.keys) }
+        var changed = false
+        for _ in 0..<limit {
+            guard let pid = review.popLast() else { break }
+            guard pid != first, pid != second else { continue }
+            let previous = entries[pid]
+            refresh(pid, using: recheck)
+            if entries[pid] != previous { changed = true }
+        }
+        return changed
     }
 
     @discardableResult public mutating func update(_ pid: Int32, with value: ApplicationContext?,
                                                   recheck: (Int32) -> ApplicationContext?) -> Bool {
         guard pid > 0, value == nil || value?.processID == pid, value != entries[pid] else { return false }
         if entries[pid] == nil {
-            // A helper may survive the next launch and exit immediately after.
-            // Give it a second look without starving the rotating sweep. When
-            // both looks find a live app, return the spare slot to older PIDs.
-            let recent = recentArrival, prior = survivedOnce
-            recentArrival = pid
-            survivedOnce = nil
-            let stayedLive = prior.map { refresh($0, using: recheck) } ?? false
-            if !stayedLive, let recent, refresh(recent, using: recheck) {
-                survivedOnce = recent
-            }
-            if review.isEmpty { review = Array(entries.keys) }
-            for _ in 0..<(stayedLive ? 2 : 1) {
-                guard let earlier = review.popLast() else { break }
-                guard earlier != prior, earlier != recent else { continue }
-                refresh(earlier, using: recheck)
-            }
+            // Revisit helpers that outlived their first two launch events
+            // without waiting for a full sweep of long-lived applications.
+            let due = arrivals[nextArrival]
+            let recent = arrivals[(nextArrival + arrivals.count - 1) % arrivals.count]
+            let prior = entries[due] != nil ? due :
+                arrivals[(nextArrival + arrivals.count - 2) % arrivals.count]
+            arrivals[nextArrival] = pid
+            nextArrival = (nextArrival + 1) % arrivals.count
+            let stayedLive = refresh(prior, using: recheck)
+            if !stayedLive && recent != prior { refresh(recent, using: recheck) }
+            sweep(limit: stayedLive ? 2 : 1, skipping: prior, and: recent, recheck: recheck)
         }
         entries[pid] = value
         return true
