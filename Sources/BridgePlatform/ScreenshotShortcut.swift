@@ -88,6 +88,14 @@ struct NativeScreenshotPresses {
     private var slots = [Press?](repeating: nil, count: 4)
     var isEmpty: Bool { slots.allSatisfy { $0 == nil } }
 
+    // Called once after disabling. A remote key has no comparable local HID state.
+    mutating func releaseNeutralKeys(_ down: Set<UInt16>) {
+        for i in slots.indices {
+            guard let press = slots[i], press.source == nil, !down.contains(press.key) else { continue }
+            slots[i] = nil
+        }
+    }
+
     mutating func discardRevokedSources() {
         for i in slots.indices where slots[i]?.source?.isCurrent == false { slots[i] = nil }
     }

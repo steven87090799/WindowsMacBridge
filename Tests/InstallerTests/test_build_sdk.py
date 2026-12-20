@@ -1,6 +1,7 @@
 import importlib.util
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location("build_sdk", ROOT / "scripts/verify-build-sdk.py")
@@ -26,6 +27,13 @@ class BuildSDKTests(unittest.TestCase):
         for output in (build_command(platform="IOS"), build_command(minos="27.0")):
             with self.assertRaises(ValueError):
                 MODULE.verify(output, "27.0")
+
+    def test_cpu_is_measured_independently_of_sdk_and_archive_name(self):
+        for arch in ("x86_64", "arm64 x86_64", "arm64e", ""):
+            with patch.object(MODULE.subprocess, "check_output", return_value=arch), self.assertRaises(ValueError):
+                MODULE.verify_binary("fake-arm64", "27.0")
+        with patch.object(MODULE.subprocess, "check_output", side_effect=["arm64\n", build_command()]):
+            self.assertEqual(MODULE.verify_binary("fixture", "27.0")["architecture"], "arm64")
 
     def test_missing_or_ambiguous_metadata_fails_closed(self):
         for output in ("", build_command() * 2, build_command().replace("sdk 27.0", "sdk unknown")):

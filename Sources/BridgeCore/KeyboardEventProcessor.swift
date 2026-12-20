@@ -10,6 +10,8 @@ public struct KeyboardEventProcessor: Sendable {
         var repeatSuppressed = false
         var outputModifiers: Modifiers = []
         var releaseDrained = false
+        var downFlags: Modifiers = []
+        var timestamp: UInt64 = 0
     }
     private var presses = [Press?](repeating: nil, count: 128)
     private var expiredRemotePresses: (low: UInt64, high: UInt64) = (0, 0)
@@ -30,6 +32,7 @@ public struct KeyboardEventProcessor: Sendable {
     private var printScreen: PrintScreenBehavior = .snipping
     public private(set) var manualPassThrough = false
     private var awaitingNeutral = true
+    private var observedNeutralEdge = false
     private var pressCount = 0
     public private(set) var modifiers = ModifierStateMachine()
     public private(set) var processedCount: UInt64 = 0
@@ -56,7 +59,7 @@ public struct KeyboardEventProcessor: Sendable {
                                    screenshotEnabled: Bool = false,
                                    printScreen: PrintScreenBehavior = .snipping,
                                    preservingModifiersOnAppChange: Bool = false) {
-        let changedContext = context.processID != newContext.processID ||
+        let changedContext = context.processID != newContext.processID || newContext.replacesProcess(context) ||
             context.bundleID != newContext.bundleID || context.mode != newContext.mode ||
             context.isBrowser != newContext.isBrowser || context.clipboardOnly != newContext.clipboardOnly
         if changedContext {
@@ -131,6 +134,7 @@ public struct KeyboardEventProcessor: Sendable {
     /// A gap makes retained presses tombstones, swallowing their later repeat/up.
     public mutating func invalidate() {
         awaitingNeutral = true
+        observedNeutralEdge = false
         modifiers.invalidate()
         for i in presses.indices where presses[i]?.rule != nil {
             presses[i]?.suppress = true
@@ -139,7 +143,7 @@ public struct KeyboardEventProcessor: Sendable {
 
     /// The old remote press can still send a late repeat or up, but no longer
     /// owns the key when the same source starts a fresh, non-repeating press.
-    mutating func expireRemoteSource() {
+    mutating func expireRemoteSource(acceptsIndependentFlags: Bool) {
         for index in presses.indices {
             guard let press = presses[index], press.rule != nil || press.suppress else { continue }
             let bit = UInt64(1) << (index % 64)
@@ -147,14 +151,16 @@ public struct KeyboardEventProcessor: Sendable {
             else { expiredRemotePresses.high |= bit }
         }
         reconcileNeutralHardware()
-        invalidate()
+        // An authenticated, self-contained stream can start its next fresh
+        // press with aggregate flags. The late-repeat/up bits above still apply.
+        if !acceptsIndependentFlags { invalidate() }
     }
 
     /// Called outside the callback after a HID state probe finds every supported key released.
     public mutating func reconcileNeutralHardware() {
         if pressCount > 0 { for i in presses.indices { presses[i] = nil } }
         pressCount = 0
-        modifiers.reset(); awaitingNeutral = false
+        modifiers.reset(); awaitingNeutral = false; observedNeutralEdge = false
     }
 
     public mutating func reconcileIndependentSourceFlags(_ value: Modifiers) {
@@ -175,23 +181,27 @@ public struct KeyboardEventProcessor: Sendable {
     }
 
     /// A transport whose flags describe its own state, including its modifier edges.
-    public mutating func processIndependentSource(_ event: KeyboardEvent) -> EventDecision {
+    public mutating func processIndependentSource(_ event: KeyboardEvent,
+        retire: (UInt16, Modifiers, Int32) -> Void = { _,_,_ in }) -> EventDecision {
         guard !event.isOwnEvent else { return .passThrough }
         // Observe a real side before filling missing groups from aggregate flags;
         // otherwise a first Right Option down fabricates an extra Left Option.
         if event.phase != .flagsChanged { reconcileIndependentSourceFlags(event.modifiers) }
-        let decision = process(event)
+        let decision = process(event, retire: retire)
         if event.phase == .flagsChanged { reconcileIndependentSourceFlags(event.modifiers) }
         return decision
     }
 
-    public mutating func process(_ event: KeyboardEvent) -> EventDecision {
+    public mutating func process(_ event: KeyboardEvent,
+        retire: (UInt16, Modifiers, Int32) -> Void = { _,_,_ in }) -> EventDecision {
         if event.isOwnEvent { return .passThrough }
         processedCount &+= 1
         if event.phase == .flagsChanged {
             if let side = event.modifierSide, let down = event.modifierDown {
                 modifiers.observe(side, down: down, aggregate: event.modifiers)
+                if !modifiers.synchronized { awaitingNeutral = true }
             }
+            observedNeutralEdge = event.modifiers.isEmpty && modifiers.aggregate.isEmpty
             // End repeats as soon as any trigger modifier is released. A later modifier
             // press must not revive the held shortcut; retain its translated key-up pair.
             suppressRepeats(after: event.modifiers)
@@ -210,9 +220,31 @@ public struct KeyboardEventProcessor: Sendable {
             if event.phase == .up { return .suppress }
         }
 
+        if let old = presses[index] {
+            if event.timestamp != 0, event.timestamp < old.timestamp { return .suppress }
+            if event.phase == .down && !event.isRepeat {
+                // Re-delivery of the same event is not an autorepeat. A later
+                // OS down or an intervening trigger edge starts a new press.
+                let dated = old.timestamp != 0 && event.timestamp != 0
+                let independentEdge = dated ? event.timestamp > old.timestamp :
+                    (old.downFlags != event.modifiers || old.repeatSuppressed || old.releaseDrained)
+                guard independentEdge else {
+                    return old.rule == nil && !old.suppress && !dated ? .passThrough : .suppress
+                }
+                if let rule = old.rule, rule.action == nil, !old.releaseDrained {
+                    retire(rule.output.keyCode, old.outputModifiers, old.contextPID)
+                }
+                presses[index] = nil; pressCount -= 1
+            }
+        }
         // Pairing takes precedence over new policy decisions, including pause.
         if let press = presses[index] {
-            if event.phase == .up { presses[index] = nil; pressCount -= 1 }
+            if event.phase == .up {
+                presses[index] = nil; pressCount -= 1
+                if pressCount == 0, observedNeutralEdge, event.modifiers.isEmpty, modifiers.aggregate.isEmpty {
+                    modifiers.reset(); awaitingNeutral = false; observedNeutralEdge = false
+                }
+            }
             if press.suppress { return .suppress }
             guard let rule = press.rule else { return .passThrough }
             if press.contextPID != context.processID || press.contextBundle != context.bundleID ||
@@ -234,11 +266,16 @@ public struct KeyboardEventProcessor: Sendable {
         }
         guard event.phase == .down else { return .passThrough }
         if event.isRepeat { return .passThrough }
+        defer {
+            presses[index]?.timestamp = event.timestamp
+            presses[index]?.downFlags = event.modifiers
+        }
 
         // Flags and side history are independent evidence. A missed flagsChanged event
         // must not silently enable a translation on an untrusted physical state.
         if event.modifiers.subtracting(.fn) != modifiers.aggregate {
             modifiers.invalidate()
+            awaitingNeutral = true; observedNeutralEdge = false
         }
 
         // Reserved emergency pause, even in a protected application. Never consumes modifiers.
@@ -258,7 +295,7 @@ public struct KeyboardEventProcessor: Sendable {
             manualPassThrough.toggle(); invalidate()
             return .togglePassThrough
         }
-        if event.modifiers.isEmpty && activePressCount == 0 { awaitingNeutral = false }
+        if event.modifiers.isEmpty && activePressCount == 0 && modifiers.synchronized { awaitingNeutral = false }
 
         let canTranslate = event.allowsTranslation && enabled && !manualPassThrough && !awaitingNeutral && modifiers.synchronized
         let clipboard = canTranslate ? ClipboardShortcutPolicy.match(key: event.keyCode, modifiers: event.modifiers,

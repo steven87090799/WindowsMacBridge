@@ -1,4 +1,5 @@
 #include <CoreFoundation/CoreFoundation.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -82,14 +83,36 @@ static void notify_stopped(int directory, unsigned attempt) {
 #endif
 }
 
-static bool acknowledged(int directory, const char *name) {
+static bool remove_ticket(int directory, const char *name, const struct stat *ticket) {
     struct stat info;
-    if (fstatat(directory, name, &info, AT_SYMLINK_NOFOLLOW) || !S_ISREG(info.st_mode) || info.st_uid != geteuid()) return false;
-    (void)unlinkat(directory, name, 0);
-    return true;
+    if (fstatat(directory, name, &info, AT_SYMLINK_NOFOLLOW) || !S_ISREG(info.st_mode) ||
+        info.st_uid != geteuid() || info.st_nlink != 1 || info.st_dev != ticket->st_dev || info.st_ino != ticket->st_ino) return false;
+    return unlinkat(directory, name, 0) == 0;
 }
 
-static bool await_relaunch(int directory, int queue, const char *name, pid_t child, bool *reaped) {
+// One bounded pass for old monitor crashes and pre-ticket acknowledgments.
+// Never follow a link, traverse a subdirectory, or touch a live handoff.
+static void prune_tickets(int directory) {
+    int copy = openat(directory, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (copy < 0) return;
+    DIR *entries = fdopendir(copy);
+    if (!entries) { close(copy); return; }
+    time_t now = time(NULL);
+    for (size_t count = 0; count < 128; ++count) {
+        struct dirent *entry = readdir(entries);
+        if (!entry) break;
+        const char *name = entry->d_name;
+        if (strlen(name) != 38 || (strncmp(name, "ready-", 6) && strncmp(name, "await-", 6)) ||
+            strspn(name + 6, "0123456789abcdef") != 32) continue;
+        struct stat info;
+        if (!fstatat(directory, name, &info, AT_SYMLINK_NOFOLLOW) && S_ISREG(info.st_mode) &&
+            (info.st_size == 0 || info.st_size == 5) && now > 86400 && info.st_mtime < now - 86400)
+            (void)remove_ticket(directory, name, &info);
+    }
+    closedir(entries);
+}
+
+static bool await_relaunch(int directory, int queue, const char *name, const struct stat *ticket, pid_t child, bool *reaped) {
     struct timespec start;
     clock_gettime(CLOCK_MONOTONIC, &start);
     bool ready = false;
@@ -100,7 +123,7 @@ static bool await_relaunch(int directory, int queue, const char *name, pid_t chi
             if (result == child) *reaped = true;
             else if (result < 0 && errno != EINTR) return false;
         }
-        if (!ready) ready = acknowledged(directory, name);
+        if (!ready) ready = remove_ticket(directory, name, ticket);
         if (*reaped && (!WIFEXITED(status) || WEXITSTATUS(status) != 0)) return false;
         if (*reaped && ready) return true;
         struct timespec current;
@@ -122,11 +145,18 @@ static bool relaunch(int directory, const char *application, RecoveryPlan plan) 
     struct kevent change;
     EV_SET(&change, directory, EVFILT_VNODE, EV_ADD | EV_CLEAR, NOTE_WRITE | NOTE_RENAME | NOTE_DELETE, 0, NULL);
     if (kevent(queue, &change, 1, NULL, 0, NULL) < 0) { close(queue); return false; }
-    char token[33], ready[64], attempt[12], window[24];
+    char token[33], pending[64], ready[64], attempt[12], window[24];
     uint8_t random[16];
     arc4random_buf(random, sizeof(random));
     for (size_t index = 0; index < sizeof(random); index++) snprintf(token + index * 2, 3, "%02x", random[index]);
     snprintf(ready, sizeof(ready), "ready-%s", token);
+    snprintf(pending, sizeof(pending), "await-%s", token);
+    // The launched app may only rename this ticket. After we remove the
+    // pending name there is no way for a late launch to publish a new file.
+    int fd = openat(directory, pending, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) { close(queue); return false; }
+    struct stat ticket;
+    if (fstat(fd, &ticket)) { close(fd); close(queue); return false; }
     snprintf(attempt, sizeof(attempt), "%u", plan.attempt);
     snprintf(window, sizeof(window), "%llu", (unsigned long long)plan.window);
     char *arguments[] = {(char *)WMB_RECOVERY_LAUNCHER, "-g", (char *)application, "--args",
@@ -135,13 +165,16 @@ static bool relaunch(int directory, const char *application, RecoveryPlan plan) 
     pid_t child = 0;
     record(directory, "relaunch_requested", plan.attempt);
     int error = posix_spawn(&child, WMB_RECOVERY_LAUNCHER, NULL, NULL, arguments, environ);
-    if (error) { close(queue); return false; }
+    if (error) { (void)remove_ticket(directory, pending, &ticket); close(fd); close(queue); return false; }
     // Bound both LaunchServices and the new App's acknowledgment. The child
     // remains unreaped until checked, so its PID cannot be recycled here.
     EV_SET(&change, child, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
     (void)kevent(queue, &change, 1, NULL, 0, NULL);
     bool reaped = false;
-    bool success = await_relaunch(directory, queue, ready, child, &reaped);
+    bool success = await_relaunch(directory, queue, ready, &ticket, child, &reaped);
+    (void)remove_ticket(directory, pending, &ticket);
+    (void)remove_ticket(directory, ready, &ticket);
+    close(fd);
     if (!reaped) {
         (void)kill(child, SIGKILL);
         while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {}
@@ -175,6 +208,7 @@ int main(int argc, char **argv) {
     int directory = open(argv[2], O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     struct stat info;
     if (directory < 0 || fstat(directory, &info) || info.st_uid != geteuid() || (info.st_mode & 0077)) return 77;
+    prune_tickets(directory);
     record(directory, "monitoring", (unsigned)attempts);
     char buffer[32];
     ssize_t count;

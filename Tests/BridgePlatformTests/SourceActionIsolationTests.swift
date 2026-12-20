@@ -17,6 +17,21 @@ private final class ActionTestClock: @unchecked Sendable {
 }
 
 @MainActor struct SourceActionIsolationTests {
+    @Test func navigationCanFinishWhileSystemLaunchIsWaiting() async throws {
+        let opener = DeferredSystemOpener()
+        var emitted: [UInt16] = []
+        let dispatcher = ShortcutActionDispatcher(marker: 1, authorization: { _ in true }, clock: { 0 },
+            systemOpener: opener, keyEmitter: { key, _, _ in emitted.append(key); return true }, textFocus: { _ in false })
+        let context = ApplicationContext(processID: 123, bundleID: "test", mode: .macOS)
+        dispatcher.update(context: context, enabled: true)
+        #expect(dispatcher.submit(.system(.openFinder), context: context))
+        for _ in 0..<500 where opener.completion == nil { try await Task.sleep(for: .milliseconds(2)) }
+        let completion = try #require(opener.completion)
+        defer { completion.resume(returning: nil); opener.completion = nil }
+        #expect(dispatcher.submit(.textNavigation(.home), context: context))
+        for _ in 0..<500 where emitted.isEmpty { try await Task.sleep(for: .milliseconds(2)) }
+        #expect(emitted == [115])
+    }
     @Test func physicalPreferenceChangeCancelsQueuedLocalActionButKeepsRemoteAction() async throws {
         // A deterministic clock tests source revocation independently of other parallel
         // AppKit image tests occupying the main actor beyond the real 0.6s deadline.

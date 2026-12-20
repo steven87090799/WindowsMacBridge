@@ -196,7 +196,9 @@ private final class CaptureJobFixture: ScreenshotCaptureJob, @unchecked Sendable
         driver.completion?(1, .userCancelled)
     }
 
-    @Test func nativeScreenshotSurvivesOrdinaryAppSwitchToThePasteDestination() async throws {
+    // Legacy replay seam. The shipping listener uses requestCapture and cancels
+    // across a policy generation. See ScreenshotDeliveryTests for that path.
+    @Test func legacyNativeFileReplayOnlySurvivesOrdinaryAppSwitchToThePasteDestination() async throws {
         let gate = DelayedImagePreparation(); defer { gate.finish.signal() }
         let board = NSPasteboard(name: .init("BridgeNativeAppChange-\(UUID().uuidString)"))
         defer { board.releaseGlobally() }

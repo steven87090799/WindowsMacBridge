@@ -6,7 +6,7 @@ import ImageIO
 import BridgeCore
 
 public enum ScreenshotClipboardResult: Equatable, Sendable {
-    case success, unreadableImage, writeFailed
+    case success, unreadableImage, writeFailed, clipboardChanged
 }
 
 public struct ScreenshotImagePayload: Sendable {
@@ -60,10 +60,13 @@ public enum ScreenshotImagePreparation {
     /// bitmap (≤ maximumDecodedBytes) + PNG output (≤ maximumFileBytes), then the
     /// pasteboard's copy of the output. The PNG fast path holds only the snapshot.
     public static func prepareResult(at url: URL) -> Result<ScreenshotImagePayload, ScreenshotFailure> {
+        prepareResult(at: url, original: nil)
+    }
+    static func prepareResult(at url: URL, original: ScreenshotFileIdentity?) -> Result<ScreenshotImagePayload, ScreenshotFailure> {
         autoreleasepool {
             guard !Task.isCancelled else { return .failure(.policyCancelled) }
             let encoded: Data
-            switch BoundedImageFile.read(url) {
+            switch original?.read(at: url) ?? BoundedImageFile.read(url) {
             case .success(let data): encoded = data
             case .failure(let failure): return .failure(failure)
             }
@@ -127,26 +130,38 @@ public enum ScreenshotImagePreparation {
 }
 
 @MainActor public enum ScreenshotClipboard {
-    // NSPasteboard has no compare-and-swap. Never restore a stale clipboard over a newer writer.
-    static func commit(_ item: NSPasteboardItem, clear: () -> Void, write: (NSPasteboardItem) -> Bool) -> ScreenshotClipboardResult {
-        clear()
+    // NSPasteboard has no atomic compare-and-swap. Do not read or restore old contents.
+    static func commit(_ item: NSPasteboardItem, expected: Int, version: () -> Int,
+                       clear: () -> Int, write: (NSPasteboardItem) -> Bool) -> ScreenshotClipboardResult {
+        guard version() == expected else { return .clipboardChanged }
+        let owned = clear()
+        guard version() == owned else { return .clipboardChanged }
         return write(item) ? .success : .writeFailed
     }
-    public static func copyImage(at url: URL, to pasteboard: NSPasteboard) -> ScreenshotClipboardResult {
-        guard let payload = ScreenshotImagePreparation.prepare(at: url) else { return .unreadableImage }
-        return write(payload, to: pasteboard)
+    private static func commit(_ item: NSPasteboardItem, to board: NSPasteboard, expected: Int) -> ScreenshotClipboardResult {
+        commit(item, expected: expected, version: { board.changeCount },
+               clear: { board.clearContents() }, write: { board.writeObjects([$0]) })
     }
-    public static func write(_ payload: ScreenshotImagePayload, to pasteboard: NSPasteboard) -> ScreenshotClipboardResult {
+    public static func copyImage(at url: URL, to pasteboard: NSPasteboard) -> ScreenshotClipboardResult {
+        let expected = pasteboard.changeCount
+        guard let payload = ScreenshotImagePreparation.prepare(at: url) else { return .unreadableImage }
+        return write(payload, to: pasteboard, expected: expected)
+    }
+    public static func write(_ payload: ScreenshotImagePayload, to pasteboard: NSPasteboard,
+                             expected: Int? = nil) -> ScreenshotClipboardResult {
+        let version = expected ?? pasteboard.changeCount
         let item = NSPasteboardItem()
         guard item.setData(payload.png, forType: NSPasteboard.PasteboardType("public.png")) else { return .writeFailed }
-        return commit(item, clear: { pasteboard.clearContents() }, write: { pasteboard.writeObjects([$0]) })
+        return commit(item, to: pasteboard, expected: version)
     }
-    public static func writeText(_ text: String, to pasteboard: NSPasteboard) -> ScreenshotClipboardResult {
+    public static func writeText(_ text: String, to pasteboard: NSPasteboard,
+                                 expected: Int? = nil) -> ScreenshotClipboardResult {
+        let version = expected ?? pasteboard.changeCount
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               text.utf8.count <= ScreenshotTextBudget.maximumUTF8Bytes else { return .unreadableImage }
         let item = NSPasteboardItem()
         guard item.setString(text, forType: .string) else { return .writeFailed }
-        return commit(item, clear: { pasteboard.clearContents() }, write: { pasteboard.writeObjects([$0]) })
+        return commit(item, to: pasteboard, expected: version)
     }
 }
 
@@ -181,6 +196,12 @@ public struct ScreenshotStatus: Equatable, Sendable {
     isolated deinit {
         listener.stop()
         if let nativeTap { CFMachPortInvalidate(nativeTap) }
+        releaseDeadline?.cancel()
+        activeJob?.cancel(.policyCancelled)
+        processing?.cancel()
+        previewPreparation?.cancel()
+        jobTimer?.cancel()
+        for (url, identity) in ownedFiles { identity.discard(at: url) }
     }
     private var listener = ScreenshotKeyListener()
     private var capture = ScreenshotCaptureLifecycle()
@@ -192,6 +213,8 @@ public struct ScreenshotStatus: Equatable, Sendable {
     /// may clear the job, and stop() removes an abandoned temporary capture.
     private var activeJobToken: ScreenshotCaptureLifecycle.Token?
     private var activeDestination: URL?
+    private var clipboardVersion = 0
+    private var ownedFiles: [URL: ScreenshotFileIdentity] = [:]
     static let temporaryCapturePrefix = "WindowsMacBridge Screenshot "
     private var sourceJob: SourceWorkToken?
     private var inputRouting = InputRoutingSnapshot()
@@ -212,7 +235,7 @@ public struct ScreenshotStatus: Equatable, Sendable {
     private var textJobToken: ScreenshotCaptureLifecycle.Token?
     private let textRecognizer: any ScreenshotTextRecognizing
     private let textRecognitionEnabled: Bool
-    private let prepareImage: @Sendable (URL) -> Result<ScreenshotImagePayload, ScreenshotFailure>
+    private let prepareImage: (@Sendable (URL) -> Result<ScreenshotImagePayload, ScreenshotFailure>)?
     private let captureTimeout: TimeInterval
     private var pendingNative: (url: URL, source: SourceWorkToken?)?
     private var nativeFileJob = false
@@ -222,7 +245,7 @@ public struct ScreenshotStatus: Equatable, Sendable {
     public init(defaults: UserDefaults = .standard, fileManager: FileManager = .default,
                 driver: (any ScreenshotCaptureDriving)? = nil, clipboard: NSPasteboard = .general,
                 authorization: (@MainActor () -> Bool)? = nil,
-                prepareImage: @escaping @Sendable (URL) -> Result<ScreenshotImagePayload, ScreenshotFailure> = ScreenshotImagePreparation.prepareResult,
+                prepareImage: (@Sendable (URL) -> Result<ScreenshotImagePayload, ScreenshotFailure>)? = nil,
                 captureTimeout: TimeInterval = 120, captureDirectory: URL? = nil,
                 textRecognizer: any ScreenshotTextRecognizing = IsolatedScreenshotTextRecognizer(),
                 textRecognitionEnabled: Bool = ProductFeatures.screenshotTextRecognition,
@@ -300,8 +323,7 @@ public struct ScreenshotStatus: Equatable, Sendable {
         runtimePolicy = policy; policyEpoch = policy.generation
         if !nativeContinuity { pendingNative = nil }
         if !preserveNativeJob {
-            activeJob?.cancel(.policyCancelled)
-            processing?.cancel(); jobTimer?.cancel(); jobTimer = nil
+            invalidateCapture("擷取期間切換了 App、設定或安全狀態，請重新截圖。")
             capture.configure(enabled: policy.permitsScreenshots, epoch: policyEpoch)
         }
         captureAllowed = policy.permitsScreenshots
@@ -317,29 +339,66 @@ public struct ScreenshotStatus: Equatable, Sendable {
         return policy.permitsInput && policy.input.screenshotEnabled && !policy.input.nativeRestorePending
     }
 
+    private var focusRevision: UInt64 = 0
+    func bindCaptureTarget(_ actions: ShortcutActionDispatcher) {
+        (driver as? NativeScreenshotCaptureDriver)?.focusedTarget = { [weak actions] in actions?.captureWindow }
+    }
+    private var releaseDeadline: DispatchWorkItem?
+    public func focusChanged() {
+        focusRevision &+= 1
+        listener.focusChanged(focusRevision)
+        if jobKind == .activeWindow, capture.hasActiveCapture {
+            invalidateCapture("目前視窗已切換，已取消視窗截圖。")
+        }
+    }
+
     private func syncListener(neutral: Bool? = nil) {
+        if enabled || keepListener {
+            releaseDeadline?.cancel(); releaseDeadline = nil
+        }
+        listener.focusChanged(focusRevision)
         listener.update(policy: runtimePolicy, enabled: enabled && captureAllowed,
                         shortcut: shortcut, routing: inputRouting, preferences: physicalPreferences,
                         neutral: neutral) { [weak self, weak worker = listener] message in
+            guard let worker, worker.inbox.offer(message) else { return }
             DispatchQueue.main.async { [weak self, weak worker] in
-                guard let self, self.listener === worker else { return }
-                switch message {
-                case let .capture(kind, source, epoch):
-                    guard self.policyEpoch == epoch else { return }
-                    self.requestCapture(kind, source: source)
-                case .escape(let epoch):
-                    if self.policyEpoch == epoch && self.jobKind == .region { self.activeJob?.noteUserCancellation() }
-                case .released:
-                    if !self.enabled && !self.keepListener { self.destroyNativeTap(keepReleases: true) }
-                case .disabled:
-                    self.destroyNativeTap()
-                    guard self.enabled else { return }
-                    if self.recovery.mayRetry(at: ProcessInfo.processInfo.systemUptime) {
-                        self.performVerification(reason: "截圖事件攔截停用")
-                    } else { self.setStatus(issue: "截圖攔截反覆停用，請重新檢查。", result: "自動恢復已暫停") }
-                }
+                guard let self, let worker, self.listener === worker else { return }
+                self.deliver(worker.inbox.take())
             }
         }
+    }
+
+    func deliver(_ batch: ScreenshotKeyInbox.Batch) {
+        if batch.disabled {
+            destroyNativeTap()
+            guard enabled else { return }
+            if recovery.mayRetry(at: ProcessInfo.processInfo.systemUptime) {
+                performVerification(reason: "截圖事件攔截停用")
+            } else { setStatus(issue: "截圖攔截反覆停用，請重新檢查。", result: "自動恢復已暫停") }
+            return
+        }
+        if batch.released && !enabled && !keepListener { destroyNativeTap(keepReleases: true) }
+        if let token = batch.escape, token == activeJobToken, capture.isCurrent(token), jobKind == .region {
+            activeJob?.noteUserCancellation()
+        }
+        guard let request = batch.capture, enabled, captureAllowed else { return }
+        guard request.epoch == policyEpoch, request.focus == focusRevision,
+              request.current(at: DispatchTime.now().uptimeNanoseconds),
+              request.source?.validForAsyncWork != false else {
+            setStatus(issue: "畫面或輸入來源已變更，或按鍵已過期。請重新截圖。", result: "已放棄過期截圖")
+            return
+        }
+        requestCapture(request.kind, source: request.source)
+        if batch.rejected { setStatus(issue: "一次只能擷取一張，已略過其他要求。", result: status.lastResult) }
+    }
+
+    private func invalidateCapture(_ message: String) {
+        guard capture.hasActiveCapture else { return }
+        capture.invalidate()
+        activeJob?.cancel(.policyCancelled); processing?.cancel()
+        listener.trackRegion(nil)
+        jobTimer?.cancel(); jobTimer = nil
+        setStatus(issue: message, result: "已取消過期截圖")
     }
 
     public func applyInputRouting(_ routing: InputRoutingSnapshot) {
@@ -349,7 +408,7 @@ public struct ScreenshotStatus: Equatable, Sendable {
         if pendingNative?.source?.isCurrent == false { pendingNative = nil }
         if sourceJob?.validForAsyncWork == false {
             dismissPreview()
-            activeJob?.cancel(.policyCancelled); processing?.cancel(); capture.invalidate()
+            invalidateCapture("來源已中斷，已取消截圖。")
             sourceJob = nil
         }
     }
@@ -360,11 +419,15 @@ public struct ScreenshotStatus: Equatable, Sendable {
         // No physical device ID exists at this stage. Conservatively cancel local work;
         // a classified remote job has its own validity token and remains independent.
         if sourceJob == nil && (activeJob != nil || processing != nil) {
-            activeJob?.cancel(.policyCancelled); processing?.cancel(); capture.invalidate()
+            invalidateCapture("鍵盤設定變更，已取消截圖。")
         }
     }
     public func requestCapture(_ kind: ScreenshotKind, source: SourceWorkToken? = nil) {
-        guard source?.validForAsyncWork ?? true, enabled, captureAllowed, let token = capture.begin() else { return }
+        guard enabled, captureAllowed, source?.validForAsyncWork != false else { return }
+        guard let token = capture.begin() else {
+            setStatus(issue: "前一張截圖仍在處理，請稍後再試。", result: status.lastResult)
+            return
+        }
         textJobToken = nil
         sourceJob = source
         nativeFileJob = false
@@ -396,17 +459,28 @@ public struct ScreenshotStatus: Equatable, Sendable {
         capture.configure(enabled: false, epoch: policyEpoch)
         recovery.reset()
         accessibilityTrusted = false
-        // A quit during capture never reaches finishCapture's cleanup; screen
-        // contents must not stay in the temporary directory.
-        if let destination = activeDestination, isTemporary(destination) { try? fileManager.removeItem(at: destination) }
-        activeDestination = nil
+        discardPendingFiles()
+    }
+
+    /// Called while AppKit is waiting for the asynchronous termination reply.
+    /// The native child has its own two-second termination escalation. Never
+    /// block the main thread or wait indefinitely for a decoder or thumbnail.
+    public func drainForTermination() async {
+        invalidateCapture("App 正在結束，已取消截圖。")
+        dismissPreview()
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(2750))
+        while activeJob != nil, !Task.isCancelled, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        discardPendingFiles()
+    }
+
+    private func discardPendingFiles() {
+        for (url, identity) in ownedFiles { identity.discard(at: url) }
+        ownedFiles.removeAll()
     }
     private var privateDirectory: URL {
         fileManager.temporaryDirectory.appendingPathComponent("local.WindowsMacBridge.Captures", isDirectory: true)
-    }
-    private func isTemporary(_ url: URL) -> Bool {
-        let folder = captureDirectoryOverride == nil ? privateDirectory : fileManager.temporaryDirectory
-        return url.deletingLastPathComponent().standardizedFileURL == folder.standardizedFileURL
     }
 
     private var cleanupStarted = false
@@ -435,7 +509,7 @@ public struct ScreenshotStatus: Equatable, Sendable {
                               let attrs = try? manager.attributesOfItem(atPath: url.path),
                               attrs[.type] as? FileAttributeType == .typeRegular,
                               let created = attrs[.creationDate] as? Date, created < cutoff else { return }
-                        try? manager.removeItem(at: url)
+                        ScreenshotFileIdentity(url)?.discardAbandoned(at: url)
                     }
                 }
             }
@@ -451,6 +525,9 @@ public struct ScreenshotStatus: Equatable, Sendable {
     private func performVerification(reason: String) {
         guard enabled else { return }
         status.lastCheck = Date()
+        // An injected authorization provider never starts a native tap, checks
+        // live TCC state, or opens the user's Desktop.
+        guard validatesNativeContext else { return }
         accessibilityTrusted = AXIsProcessTrusted()
         guard fileManager.isExecutableFile(atPath: "/usr/sbin/screencapture") else {
             destroyNativeTap()
@@ -523,13 +600,34 @@ public struct ScreenshotStatus: Equatable, Sendable {
     }
 
     private func destroyNativeTap(keepReleases: Bool = false) {
-        if keepReleases && !listener.empty { return }
-        guard let nativeTap else { return }
+        if keepReleases && !listener.empty {
+            guard releaseDeadline == nil else { return }
+            let work = DispatchWorkItem { [weak self, weak worker = listener] in
+                guard let self, let worker, self.listener === worker, !self.enabled, !self.keepListener else { return }
+                let keys: [UInt16] = [1, 20, 21, 105]
+                let down = self.validatesNativeContext ? Set(keys.filter { CGEventSource.keyState(.hidSystemState, key: $0) }) : []
+                worker.releaseNeutralKeys(down)
+                if worker.empty { self.destroyNativeTap(); return }
+                // An unplugged keyboard, remote disconnect or stuck HID state
+                // cannot keep the disabled feature's tap alive indefinitely.
+                let deadline = DispatchWorkItem { [weak self, weak worker] in
+                    guard let self, self.listener === worker, !self.enabled, !self.keepListener else { return }
+                    self.destroyNativeTap()
+                }
+                self.releaseDeadline = deadline
+                DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: deadline)
+            }
+            releaseDeadline = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
+            return
+        }
+        releaseDeadline?.cancel(); releaseDeadline = nil
         listener.stop()
+        listener = ScreenshotKeyListener()
+        guard let nativeTap else { return }
         CGEvent.tapEnable(tap: nativeTap, enable: false)
         CFMachPortInvalidate(nativeTap)
         self.nativeTap = nil
-        listener = ScreenshotKeyListener()
         status.tapActive = false
     }
 
@@ -551,23 +649,29 @@ public struct ScreenshotStatus: Equatable, Sendable {
             _ = capture.complete(token); updateWorkStatus(); return
         }
         if textJobToken != token { textJobToken = nil }
+        clipboardVersion = clipboard.changeCount
         dismissPreview()
         jobKind = kind
         // An explicit screenshot is the only general-mode action that may request
         // screen recording. Never request it during startup or a status check.
         if validatesNativeContext && !CGPreflightScreenCaptureAccess() && !permissionRequested {
             permissionRequested = true; _ = CGRequestScreenCaptureAccess()
+            // A modal permission prompt can outlive the original screen and intent.
+            if capture.complete(token) {
+                setStatus(issue: "請確認螢幕錄製授權，準備好後重新截圖。", result: "等待重新操作")
+            }
+            return
         }
         guard isAuthorized() else {
             if textJobToken == token { textJobToken = nil }
             if capture.complete(token) { setStatus(issue: "螢幕錄製權限不可用。", result: "permissionDenied") }
             return
         }
-        guard kind == .fullScreenSave || prepareDirectory() else {
+        guard prepareDirectory() else {
             if capture.complete(token) { setStatus(issue: "無法建立私人截圖暫存資料夾。", result: "writeFailed") }
             return
         }
-        let destination = captureURL(for: kind)
+        let destination = captureURL(for: .region)
         activeDestination = destination
         scheduleCaptureTimeout(token)
         jobKind = kind
@@ -576,14 +680,19 @@ public struct ScreenshotStatus: Equatable, Sendable {
             activeJobToken = token
             activeJob = try driver.launch(to: destination, kind: kind,
                 processID: runtimePolicy?.input.foreground.processID ?? 0) { [weak self] code, failure in
+                let identity = ScreenshotFileIdentity(destination)
                 Task { @MainActor [weak self] in
-                    await self?.finishCapture(exitCode: code, failure: failure, url: destination, token: token)
+                    guard let self else { identity?.discard(at: destination); return }
+                    guard self.activeJobToken == token, self.activeDestination == destination else { return }
+                    self.listener.trackRegion(nil)
+                    await self.finishCapture(exitCode: code, failure: failure, url: destination, token: token, identity: identity)
                 }
             }
+            listener.trackRegion(kind == .region ? token : nil)
         } catch {
             jobTimer?.cancel(); jobTimer = nil
             if activeJobToken == token { activeJobToken = nil; activeJob = nil }
-            if isTemporary(destination) { try? fileManager.removeItem(at: destination) }
+            ScreenshotFileIdentity(destination)?.discard(at: destination)
             if activeDestination == destination { activeDestination = nil }
             if textJobToken == token { textJobToken = nil }
             guard capture.complete(token) else { return }
@@ -607,12 +716,16 @@ public struct ScreenshotStatus: Equatable, Sendable {
         jobTimer = timer; timer.resume()
     }
 
-    private func finishCapture(exitCode: Int32, failure: ScreenshotFailure?, url: URL, token: ScreenshotCaptureLifecycle.Token) async {
-        // Location alone never grants ownership of a system-created file.
-        let temporary = !nativeFileJob && isTemporary(url)
-        var previewOwnsTemporary = false
+    private func finishCapture(exitCode: Int32, failure: ScreenshotFailure?, url: URL, token: ScreenshotCaptureLifecycle.Token,
+                               identity: ScreenshotFileIdentity? = nil) async {
+        let version = clipboardVersion
+        let stage = !nativeFileJob
+        if stage, let identity {
+            ownedFiles[url] = identity
+            if validatesNativeContext { identity.markTemporary(at: url) }
+        }
         defer {
-            if temporary && !previewOwnsTemporary { try? fileManager.removeItem(at: url) }
+            if stage { ownedFiles.removeValue(forKey: url)?.discard(at: url) }
             if activeDestination == url { activeDestination = nil }
             if textJobToken == token { textJobToken = nil }
             updateWorkStatus()
@@ -636,6 +749,11 @@ public struct ScreenshotStatus: Equatable, Sendable {
             setStatus(issue: failure == .userCancelled ? nil : "截圖失敗：\(failure.rawValue)", result: failure.rawValue)
             return
         }
+        guard !stage || (identity != nil && identity == ScreenshotFileIdentity(url)) else {
+            jobTimer?.cancel(); jobTimer = nil
+            if capture.complete(token) { setStatus(issue: "擷取檔案已變更。", result: "diskFailure") }
+            return
+        }
         let prepare = prepareImage
         let recognizesText = textJobToken == token
         // OS-owned native files already have the system's own floating thumbnail.
@@ -645,7 +763,7 @@ public struct ScreenshotStatus: Equatable, Sendable {
         let recognizer = textRecognizer
         let work = Task.detached(priority: .userInitiated) {
             guard !Task.isCancelled else { return Result<ScreenshotProcessedOutput, ScreenshotFailure>.failure(.policyCancelled) }
-            let result = prepare(url)
+            let result = prepare?(url) ?? ScreenshotImagePreparation.prepareResult(at: url, original: identity)
             guard !Task.isCancelled else { return .failure(.policyCancelled) }
             switch result {
             case .failure(let failure): return .failure(failure)
@@ -669,6 +787,10 @@ public struct ScreenshotStatus: Equatable, Sendable {
             return
         }
         guard capture.complete(token) else { return }
+        guard !stage || identity == ScreenshotFileIdentity(url) else {
+            setStatus(issue: "截圖原件已被替換或移除。", result: "diskFailure")
+            return
+        }
         let output: ScreenshotProcessedOutput
         switch payload {
         case .success(let value): output = value
@@ -685,29 +807,42 @@ public struct ScreenshotStatus: Equatable, Sendable {
             return
         }
         if case .text(let text) = output {
-            if ScreenshotClipboard.writeText(text, to: clipboard) == .success {
-                setStatus(issue: nil, result: "已複製 \(text.count) 字；可直接貼上")
-            } else { setStatus(issue: "文字無法寫入剪貼簿。", result: "writeFailed") }
+            switch ScreenshotClipboard.writeText(text, to: clipboard, expected: version) {
+            case .success: setStatus(issue: nil, result: "已複製 \(text.count) 字；可直接貼上")
+            case .clipboardChanged: setStatus(issue: "已保留較新的剪貼簿。", result: "clipboardChanged")
+            default: setStatus(issue: "文字無法寫入剪貼簿。", result: "writeFailed")
+            }
             return // Never log recognized text or retain it in status/preferences.
         }
         guard case .image(let image) = output else { return }
-        let result = ScreenshotClipboard.write(image, to: clipboard)
-        switch result {
-        case .unreadableImage:
-            setStatus(issue: "圖片已儲存，但無法讀取以複製到剪貼簿。", result: "儲存成功、複製失敗")
-            log("截圖無法讀取以複製（\(jobKind)）")
-            return
-        case .writeFailed:
-            setStatus(issue: temporary ? "截圖無法寫入剪貼簿，暫存圖不會保留。" : "圖片已儲存，但無法寫入剪貼簿。",
-                      result: temporary ? "複製失敗" : "儲存成功、複製失敗")
-            log("截圖剪貼簿寫入失敗（\(jobKind)）")
-            return
-        case .success: break
+        let saveRequested = stage && jobKind == .fullScreenSave
+        var original = url
+        var saved = false
+        if saveRequested, let identity {
+            let destination = captureURL(for: .fullScreenSave)
+            guard sourceJob?.validForAsyncWork != false, isAuthorized() else {
+                setStatus(issue: "來源或擷取權限已變更。", result: "policyCancelled")
+                return
+            }
+            if identity.publish(from: url, to: destination) {
+                ownedFiles.removeValue(forKey: url)
+                original = destination; saved = true
+            }
         }
-        setStatus(issue: nil, result: "截圖已複製，可直接貼上")
-        // Copy is committed before optional UI work. A slow thumbnail cannot
-        // delay pasting, and a newer capture/policy change invalidates this UI.
-        log(temporary ? "截圖已複製（\(jobKind)）" : "截圖已儲存並複製（\(jobKind)）")
+        guard sourceJob?.validForAsyncWork != false, isAuthorized() else {
+            setStatus(issue: "已取消複製。", result: saved ? "儲存成功、複製取消" : "policyCancelled")
+            return
+        }
+        let result = ScreenshotClipboard.write(image, to: clipboard, expected: version)
+        if result != .success {
+            let detail = result == .clipboardChanged ? "已保留較新的剪貼簿。" : "剪貼簿寫入失敗。"
+            let save = saved ? "圖片已儲存。" : (saveRequested ? "未能儲存圖片。" : "")
+            setStatus(issue: save + detail, result: saved ? "儲存成功、複製失敗" : (result == .clipboardChanged ? "clipboardChanged" : "複製失敗"))
+            return
+        }
+        setStatus(issue: saveRequested && !saved ? "未能儲存桌面檔案，請檢查位置與權限。" : nil,
+                  result: saved ? "截圖已儲存並複製" : "截圖已複製，可直接貼上")
+        log(saved ? "截圖已儲存並複製（\(jobKind)）" : "截圖已複製（\(jobKind)）")
         if preparesPreview {
             let prepare = prepareThumbnail
             let bytes = image.png
@@ -720,8 +855,10 @@ public struct ScreenshotStatus: Equatable, Sendable {
             previewPreparation = nil
             guard !work.isCancelled, enabled, captureAllowed,
                   previewSource?.validForAsyncWork ?? true, let thumbnail else { return }
-            let accepted = onPreviewReady?(.init(thumbnailPNG: thumbnail, sourceURL: url, ownsSourceFile: temporary)) == true
-            previewOwnsTemporary = accepted && temporary
+            guard identity != nil, identity == ScreenshotFileIdentity(original) else { return }
+            let accepted = onPreviewReady?(.init(thumbnailPNG: thumbnail, sourceURL: original,
+                                                  ownsSourceFile: !saved, identity: identity)) == true
+            if accepted { ownedFiles.removeValue(forKey: url) }
         }
     }
 
@@ -760,6 +897,7 @@ public struct ScreenshotStatus: Equatable, Sendable {
         guard let token = capture.begin() else { pendingNative = (url, source); return }
         textJobToken = nil
         sourceJob = source; nativeFileJob = true; jobKind = .fullScreen
+        clipboardVersion = clipboard.changeCount
         scheduleCaptureTimeout(token)
         setStatus(issue: nil, result: "正在複製 macOS 截圖")
         Task { [weak self] in
@@ -794,6 +932,6 @@ public struct ScreenshotStatus: Equatable, Sendable {
     }
 
     private func log(_ message: String) {
-        logger.log(message)
+        if validatesNativeContext { logger.log(message) }
     }
 }

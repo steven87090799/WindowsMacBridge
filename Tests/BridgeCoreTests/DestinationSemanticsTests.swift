@@ -2,6 +2,52 @@ import Testing
 @testable import BridgeCore
 
 struct DestinationSemanticsTests {
+    @Test func explicitChromePassThroughIsTemporaryAndKeepsTheRegistryContextIntact() throws {
+        let browser = ApplicationContext(processID: 17, bundleID: "com.google.Chrome", mode: .macOS, isBrowser: true)
+        let session = try #require(ChromeRemotePassThrough(foreground: browser, uptime: 42))
+        let guest = try #require(session.resolve(browser, uptime: 43, shortcutsEnabled: true))
+        #expect(guest.mode == .remoteWindows)
+        #expect(browser.mode == .macOS)
+        #expect(session.resolve(browser, uptime: session.deadline, shortcutsEnabled: true) == nil)
+        #expect(session.resolve(browser, uptime: 45, shortcutsEnabled: false) == nil)
+        var other = browser
+        other.processID = 18
+        #expect(session.resolve(other, uptime: 44, shortcutsEnabled: true) == nil)
+        other = browser
+        other.bundleID = "com.apple.Safari"
+        #expect(ChromeRemotePassThrough(foreground: other, uptime: 43) == nil)
+        #expect(session.resolve(other, uptime: 44, shortcutsEnabled: true) == nil)
+        #expect(ChromeRemotePassThrough(foreground: guest, uptime: 43) == nil)
+        let actual = DestinationSemanticPolicy.context(target: 17, foreground: guest, recipients: [17: browser])
+        #expect(actual == guest)
+        var processor = KeyboardEventProcessor()
+        for context in [browser, guest, browser] {
+            processor.configure(context: context, enabled: true, layoutSupported: true)
+            processor.reconcileNeutralHardware()
+            processor.reconcileIndependentSourceFlags(.control)
+            for key: UInt16 in [8, 7, 9, 0, 6] {
+                let result = processor.process(.init(.down, keyCode: key, modifiers: .control))
+                #expect((result == .passThrough) == (context.mode == .remoteWindows))
+                _ = processor.process(.init(.up, keyCode: key, modifiers: .control))
+            }
+        }
+    }
+
+    @Test func unresolvedRemoteAndVMHelpersPassThroughUntilResolved() throws {
+        let panel = ApplicationContext(processID: 20, bundleID: "local.panel", mode: .macOS)
+        for mode: ApplicationMode in [.remoteWindows, .virtualMachine] {
+            let guest = ApplicationContext(processID: 17, mode: mode)
+            let unknown = try #require(DestinationSemanticPolicy.context(target: 20, foreground: guest, recipients: [:]))
+            #expect(unknown.clipboardOnly && unknown.mode == mode)
+            var processor = KeyboardEventProcessor()
+            processor.configure(context: unknown, enabled: true, layoutSupported: true)
+            processor.reconcileNeutralHardware()
+            processor.reconcileIndependentSourceFlags(.control)
+            #expect(processor.process(.init(.down, keyCode: 8, modifiers: .control)) == .passThrough)
+            #expect(DestinationSemanticPolicy.context(target: 20, foreground: guest, recipients: [20: panel]) == panel)
+        }
+    }
+
     @Test func denyingHelperActionsPreservesOriginalPairsInsteadOfSwallowingLegacyChords() {
         for usage: UInt16 in [0x3b, 0x4c, 0x46] { // F2, Delete and Print Screen require actions.
             var hid = HIDTranslationEngine(); _ = hid.register(1)
@@ -42,7 +88,7 @@ struct DestinationSemanticsTests {
             #expect(released && output.isEmpty)
         }
     }
-    @Test func globalWindowsChordsAreEncodedInHIDBeforeWindowServerCanStealWinTab() {
+    @Test func hidEncodesOnlyTheSystemChordsExplicitlyAssignedToIt() {
         for modifier in WindowsKeyModifier.allCases {
             for (key, output, flags): (UInt16, UInt16, UInt8) in [(0x2b,0x52,1), (0x15,0x2c,8), (0x0f,0x14,9)] {
                 var hid = HIDTranslationEngine(); _ = hid.register(1)

@@ -35,7 +35,18 @@ import InputSourceCore
             alert.messageText = "請先將 App 拖進「應用程式」"
             alert.informativeText = "將 WindowsMacBridge 拖進「應用程式」，再從那裡開啟。"
             alert.addButton(withTitle: "好")
-            alert.runModal()
+            if controller.installationRecoveryPending {
+                alert.messageText = "偵測到中斷的進階安裝"
+                alert.informativeText = "請保留原位置與復原資料，不要先拖入另一份 App。需要由指定發行者簽署並經 Apple 公證的完整正式版才能復原。"
+                if controller.distributionSupportsSetup {
+                    alert.informativeText += "驗證通過後會要求管理員確認。本次不會安裝新版。"
+                    alert.addButton(withTitle: "只復原中斷的安裝")
+                }
+            }
+            if alert.runModal() == .alertSecondButtonReturn, controller.installationRecoveryPending {
+                do { try BundledBackendInstaller.launch(recoverOnly: true); return }
+                catch { NSAlert(error: error).runModal() }
+            }
             NSApp.terminate(nil)
             return
         }
@@ -57,8 +68,18 @@ import InputSourceCore
             CommandLine.arguments.contains("--permission-relaunch") { showSettings() }
     }
     private func updateStatusItem() {
-        let tooltip = "WindowsMacBridge"
-        if tooltip != lastTooltip { item.button?.toolTip = tooltip; lastTooltip = tooltip }
+        let direct = controller.chromePassThroughActive
+        let tooltip = direct ? "WindowsMacBridge · Chrome 網頁遠端直通中，切換 App 即結束" : "WindowsMacBridge"
+        let title = direct ? "直通" : ""
+        if item.button?.title != title {
+            item.button?.title = title
+            item.button?.imagePosition = direct ? .imageLeading : .imageOnly
+        }
+        if tooltip != lastTooltip {
+            item.button?.toolTip = tooltip
+            item.button?.setAccessibilityLabel(tooltip)
+            lastTooltip = tooltip
+        }
         let active = controller.isOperating
         if active != lastActive {
             item.button?.image = active ? BrandAssets.active : BrandAssets.paused
@@ -76,8 +97,27 @@ import InputSourceCore
             }
             while !Task.isCancelled {
                 if await controller.restoreNativeMappingForTermination() {
+                    let released = await controller.waitForInputRelease()
+                    guard !Task.isCancelled else { return }
+                    if !released {
+                        let alert = NSAlert()
+                        alert.messageText = "尚未確認輸入後端已釋放鍵盤"
+                        alert.informativeText = "自動重開已暫停。可取消結束，確認鍵盤恢復正常後再試。若選擇直接結束，請先確認鍵盤狀態再手動開啟。"
+                        alert.addButton(withTitle: "取消結束")
+                        alert.addButton(withTitle: "結束且不自動重開")
+                        if alert.runModal() != .alertSecondButtonReturn {
+                            controller.cancelTermination()
+                            terminationTask = nil
+                            sender.reply(toApplicationShouldTerminate: false)
+                            return
+                        }
+                    }
+                    // A failed relaunch can still cancel while the drained
+                    // thread is alive. Only stop it once quitting is final.
+                    let proceed = !released || controller.confirmTermination()
+                    if proceed { await controller.finishInputThread() }
                     terminationTask = nil
-                    sender.reply(toApplicationShouldTerminate: true)
+                    sender.reply(toApplicationShouldTerminate: proceed)
                     return
                 }
                 guard !Task.isCancelled else { return }
@@ -159,6 +199,13 @@ import InputSourceCore
         menu.removeAllItems()
         let enabled = action("Windows 模式總開關", #selector(toggleEnabled), in: menu, symbol: "keyboard")
         enabled.state = controller.settings.enabled ? .on : .off
+        let direct = controller.chromePassThroughActive
+        let remote = action(direct ? "結束 Chrome 網頁遠端直通" :
+            "Chrome 網頁遠端直通（所有分頁，最多 \(ChromeRemotePassThrough.minutes) 分鐘）",
+            #selector(toggleChromePassThrough), in: menu, symbol: "desktopcomputer")
+        remote.state = direct ? .on : .off
+        remote.isEnabled = direct || controller.canStartChromePassThrough
+        remote.toolTip = "請先切到一般 Chrome。開啟後保留原始快捷鍵，切換 App 即結束。"
         action("恢復／重啟引擎", #selector(resume), in: menu, symbol: "arrow.clockwise")
         let pause = NSMenuItem(title: "暫停所有輸入輔助", action: nil, keyEquivalent: "")
         pause.image = NSImage(systemSymbolName: "pause.circle", accessibilityDescription: nil)
@@ -207,6 +254,7 @@ import InputSourceCore
         if let symbol { entry.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) }
         entry.target = self; menu.addItem(entry); return entry
     }
+    @objc private func toggleChromePassThrough() { controller.toggleChromePassThrough() }
     @objc private func toggleGuard() { controller.inputSources.setEnabled(!controller.sourceStatus.enabled) }
     @objc private func captureScreenshotText() { controller.captureScreenshotText() }
     @objc private func cancelScreenshot() { controller.cancelScreenshot() }
@@ -218,7 +266,7 @@ import InputSourceCore
     }
     @objc private func resumeSourceDetection() { controller.inputSources.resumeDetection() }
     @objc private func toggleEnabled() { controller.setEnabled(!controller.settings.enabled) }
-    @objc private func resume() { controller.resume() }
+    @objc private func resume() { controller.restartByUser() }
     @objc private func pauseTimed(_ item: NSMenuItem) { controller.pause(minutes: item.tag) }
     @objc private func pauseUntilRestart() { controller.pause(minutes: nil) }
     @objc private func quit() { NSApp.terminate(nil) }

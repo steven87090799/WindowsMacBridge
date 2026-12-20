@@ -10,7 +10,10 @@ import BridgePlatform
     private var viewer: ScreenshotPreviewWindow?
     private let expirationDelay: TimeInterval
 
-    init(expirationDelay: TimeInterval = 5) {
+    private let clipboard: NSPasteboard
+
+    init(expirationDelay: TimeInterval = 5, clipboard: NSPasteboard = .general) {
+        self.clipboard = clipboard
         self.expirationDelay = expirationDelay
         super.init()
     }
@@ -63,17 +66,15 @@ import BridgePlatform
         panel?.contentView = nil; panel?.close(); panel = nil
         let previousViewer = viewer; viewer = nil
         previousViewer?.onClose = nil; previousViewer?.close()
-        if let value = preview, value.ownsSourceFile {
-            try? FileManager.default.removeItem(at: value.sourceURL)
-        }
+        preview?.discardTemporaryOriginal()
         preview = nil
     }
 
     @objc private func openPreview() {
-        guard let value = preview, let image = NSImage(data: value.thumbnailPNG) else { return }
+        guard let value = preview, value.isCurrent, let image = NSImage(data: value.thumbnailPNG) else { dismiss(); return }
         let screen = panel?.screen ?? NSScreen.main
         let frame = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 800, height: 600)
-        let opened = ScreenshotPreviewWindow(sourceURL: value.sourceURL, imageSize: image.size, visibleFrame: frame, thumbnail: image)
+        let opened = ScreenshotPreviewWindow(preview: value, imageSize: image.size, visibleFrame: frame, clipboard: clipboard, thumbnail: image)
         opened.onClose = { [weak self] in self?.viewer = nil; self?.dismiss() }
         viewer = opened
         expiration?.cancel(); expiration = nil

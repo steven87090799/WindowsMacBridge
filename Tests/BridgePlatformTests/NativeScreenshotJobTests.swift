@@ -32,6 +32,7 @@ private final class NativeJobProbe: @unchecked Sendable {
             let job = NativeScreenshotJob(executable: URL(fileURLWithPath: "/bin/sh"),
                 prepareArguments: { ["-c", "printf '%s\\n' '\(message)' >&2; exit 1"] },
                 completion: { _, failure in probe.complete(failure) })
+            if expected == .permissionDenied || expected == .diskFailure { job.noteUserCancellation() }
             job.start()
             for _ in 0..<100 where !probe.state.2 { try await Task.sleep(for: .milliseconds(2)) }
             #expect(probe.state.2 && probe.state.3 == expected)

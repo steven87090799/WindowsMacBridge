@@ -12,6 +12,7 @@ public final class DeferredSignalMailbox: @unchecked Sendable {
     public func offer(_ signal: UInt32) -> Bool {
         WMBDeferredSignalsOffer(storage, signal)
     }
+    public var hasPending: Bool { WMBDeferredSignalsPending(storage) }
     public func take() -> UInt32 {
         WMBDeferredSignalsTake(storage)
     }

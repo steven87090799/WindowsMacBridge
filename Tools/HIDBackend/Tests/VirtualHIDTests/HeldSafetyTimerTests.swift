@@ -2,6 +2,12 @@ import Testing
 import HIDLifecycle
 
 struct HeldSafetyTimerTests {
+    @Test func cachedPhysicalStateRequiresTwoNewerNeutralReadings() {
+        var evidence = HeldReleaseEvidence(down: 10)
+        let observations: [UInt64] = Array(repeating: 0, count: 30) + [9, 10, 11, 0, 15, 15]
+        let decisions = observations.map { evidence.confirmsRelease(neutralTimestamp: $0) }
+        #expect(decisions == Array(repeating: false, count: observations.count - 1) + [true])
+    }
     @Test func outstandingOutputAdvancesAnAlreadyArmedHeldOnlyDeadline() {
         let timer = HeldSafetyTimer(); defer { timer.cancel() }
         timer.schedule(after: HeldSafetyPolicy.heldDeadline, now: 100) {}

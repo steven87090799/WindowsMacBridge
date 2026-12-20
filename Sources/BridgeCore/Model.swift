@@ -107,7 +107,14 @@ public struct ApplicationContext: Equatable, Sendable {
     public var mode: ApplicationMode
     public var executablePath: String
     public var isBrowser: Bool
+    /// In-memory evidence of PID reuse, when provided by NSRunningApplication.
+    public var launchTime: TimeInterval?
     public var clipboardOnly: Bool = false
+    public func replacesProcess(_ previous: ApplicationContext) -> Bool {
+        guard processID > 0, processID == previous.processID else { return false }
+        if let launchTime, let earlier = previous.launchTime, launchTime != earlier { return true }
+        return !bundleID.isEmpty && !previous.bundleID.isEmpty && bundleID != previous.bundleID
+    }
     public init(processID: Int32 = 0, bundleID: String = "", displayName: String = "Unknown",
                 mode: ApplicationMode = .disabled, executablePath: String = "", isBrowser: Bool = false) {
         self.processID = processID; self.bundleID = bundleID
@@ -125,6 +132,8 @@ public struct KeyboardEvent: Sendable {
     public var isOwnEvent: Bool
     public var modifierSide: ModifierSide?
     public var modifierDown: Bool?
+    /// Monotonic CGEvent timestamp. Zero indicates unavailable transport evidence.
+    public var timestamp: UInt64 = 0
     public var allowsTranslation = true
     /// The native adapter supplies the actual Finder cut-intent state. Offline
     /// rule previews retain the conditional move branch by default.

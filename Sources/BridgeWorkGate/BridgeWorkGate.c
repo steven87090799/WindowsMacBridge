@@ -32,6 +32,9 @@ bool WMBDeferredSignalsOffer(WMBDeferredSignals *signals, uint32_t bits) {
     unsigned long long previous = atomic_fetch_or_explicit(&signals->state, drainScheduled | bits, memory_order_acq_rel);
     return (previous & drainScheduled) == 0;
 }
+bool WMBDeferredSignalsPending(const WMBDeferredSignals *signals) {
+    return (uint32_t)atomic_load_explicit(&signals->state, memory_order_acquire) != 0;
+}
 uint32_t WMBDeferredSignalsTake(WMBDeferredSignals *signals) {
     return (uint32_t)atomic_exchange_explicit(&signals->state, 0, memory_order_acq_rel);
 }
@@ -67,8 +70,9 @@ uint64_t WMBClipboardIntentPending(const WMBClipboardIntent *intent) {
     uint64_t ticket = atomic_load_explicit(&intent->state, memory_order_acquire);
     return (ticket & 1ULL) ? ticket : 0;
 }
-void WMBClipboardIntentFinish(WMBClipboardIntent *intent, uint64_t ticket) {
+bool WMBClipboardIntentFinish(WMBClipboardIntent *intent, uint64_t ticket) {
+    if (!(ticket & 1ULL)) return false;
     unsigned long long expected = ticket;
-    atomic_compare_exchange_strong_explicit(&intent->state, &expected, ticket & ~1ULL,
+    return atomic_compare_exchange_strong_explicit(&intent->state, &expected, ticket & ~1ULL,
                                            memory_order_acq_rel, memory_order_acquire);
 }

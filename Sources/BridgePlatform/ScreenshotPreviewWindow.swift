@@ -9,14 +9,27 @@ import BridgeCore
     private let imageView: NSImageView
     private let sourceURL: URL
     private let clipboard: NSPasteboard
+    private let original: ScreenshotFileIdentity?
     private var copyTask: Task<Void, Never>?
     private var imageTask: Task<Void, Never>?
     private var closed = false
     public var onClose: (() -> Void)?
 
-    public init(sourceURL: URL, imageSize: NSSize, visibleFrame: NSRect,
-                clipboard: NSPasteboard = .general, thumbnail: NSImage? = nil) {
+    public convenience init(sourceURL: URL, imageSize: NSSize, visibleFrame: NSRect,
+                            clipboard: NSPasteboard = .general, thumbnail: NSImage? = nil) {
+        self.init(sourceURL: sourceURL, original: ScreenshotFileIdentity(sourceURL), imageSize: imageSize,
+                  visibleFrame: visibleFrame, clipboard: clipboard, thumbnail: thumbnail)
+    }
+
+    public convenience init(preview: ScreenshotPreview, imageSize: NSSize, visibleFrame: NSRect,
+                            clipboard: NSPasteboard, thumbnail: NSImage) {
+        self.init(sourceURL: preview.sourceURL, original: preview.identity, imageSize: imageSize,
+                  visibleFrame: visibleFrame, clipboard: clipboard, thumbnail: thumbnail)
+    }
+    private init(sourceURL: URL, original: ScreenshotFileIdentity?, imageSize: NSSize, visibleFrame: NSRect,
+                 clipboard: NSPasteboard, thumbnail: NSImage?) {
         self.sourceURL = sourceURL; self.clipboard = clipboard
+        self.original = original
         let frame = Self.frame(imageSize: imageSize, visibleFrame: visibleFrame)
         let viewer = ScreenshotViewerWindow(contentRect: .init(origin: .zero, size: frame.size),
             styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
@@ -41,22 +54,21 @@ import BridgeCore
         viewer.copyImage = { [weak self] in self?.copyImage() }
         viewer.setFrame(frame, display: false)
         imageTask = Task { [weak self] in
-            let worker = Task.detached(priority: .userInitiated) { Self.displayImage(at: sourceURL) }
+            guard let original else { return }
+            let worker = Task.detached(priority: .userInitiated) { Self.displayImage(at: sourceURL, original: original) }
             let image = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
-            guard let self, !Task.isCancelled, let image else { return }
+            guard let self, !Task.isCancelled, let image, original == ScreenshotFileIdentity(sourceURL) else { return }
             imageView.image = NSImage(cgImage: image, size: .init(width: image.width, height: image.height))
         }
     }
 
     /// Decode only display-sized pixels on demand. The full-resolution original
     /// stays on disk for Copy. No QuickLook/Vision framework enters the GUI.
-    nonisolated static func displayImage(at url: URL) -> CGImage? {
+    nonisolated static func displayImage(at url: URL, original: ScreenshotFileIdentity) -> CGImage? {
         autoreleasepool {
             guard !Task.isCancelled,
-                  let file = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
-                  file.isRegularFile == true, file.isSymbolicLink != true,
-                  let bytes = file.fileSize, bytes > 0, bytes <= ImageMemoryBudget.maximumFileBytes,
-                  let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+                  case .success(let bytes) = original.read(at: url),
+                  let source = CGImageSourceCreateWithData(bytes as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
                   CGImageSourceGetType(source) as String? == "public.png", CGImageSourceGetCount(source) == 1,
                   let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
                   let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
@@ -102,15 +114,23 @@ import BridgeCore
     }
 
     private func copyImage() {
-        guard !closed, copyTask == nil else { return }
+        guard !closed, copyTask == nil, let original else { return }
         let sourceURL = sourceURL
+        let expected = clipboard.changeCount
         copyTask = Task { [weak self] in
-            let worker = Task.detached(priority: .userInitiated) { ScreenshotImagePreparation.prepare(at: sourceURL) }
+            let worker = Task.detached(priority: .userInitiated) {
+                try? ScreenshotImagePreparation.prepareResult(at: sourceURL, original: original).get()
+            }
             let payload = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
             guard let self else { return }
             copyTask = nil
-            guard !closed, !Task.isCancelled, let payload else { return }
-            _ = ScreenshotClipboard.write(payload, to: clipboard)
+            guard !closed, !Task.isCancelled else { return }
+            guard let payload, original == ScreenshotFileIdentity(sourceURL) else { window.title = "截圖預覽 · 原圖已變更或無法讀取"; return }
+            switch ScreenshotClipboard.write(payload, to: clipboard, expected: expected) {
+            case .success: window.title = "截圖預覽 · 已複製"
+            case .clipboardChanged: window.title = "截圖預覽 · 已保留較新的剪貼簿"
+            case .unreadableImage, .writeFailed: window.title = "截圖預覽 · 複製失敗"
+            }
         }
     }
 }

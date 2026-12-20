@@ -15,3 +15,16 @@ public enum HeldSafetyPolicy {
         return nil
     }
 }
+
+/// An elapsed interval alone never authorizes a release. Only two consecutive
+/// independent safety ticks with a newer neutral HID value contradict a down.
+public struct HeldReleaseEvidence: Sendable {
+    private let down: UInt64
+    private var candidate: UInt64?
+    public init(down: UInt64) { self.down = down }
+    public mutating func confirmsRelease(neutralTimestamp: UInt64) -> Bool {
+        guard down > 0, neutralTimestamp > down else { candidate = nil; return false }
+        defer { candidate = neutralTimestamp }
+        return candidate.map { neutralTimestamp >= $0 } ?? false
+    }
+}

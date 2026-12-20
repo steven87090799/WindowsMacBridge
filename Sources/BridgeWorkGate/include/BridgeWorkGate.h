@@ -12,6 +12,7 @@ typedef struct WMBDeferredSignals WMBDeferredSignals;
 WMBDeferredSignals *WMBDeferredSignalsCreate(void);
 void WMBDeferredSignalsDestroy(WMBDeferredSignals *signals);
 bool WMBDeferredSignalsOffer(WMBDeferredSignals *signals, uint32_t bits);
+bool WMBDeferredSignalsPending(const WMBDeferredSignals *signals);
 uint32_t WMBDeferredSignalsTake(WMBDeferredSignals *signals);
 uint32_t WMBDeferredSignalsInvalidate(WMBDeferredSignals *signals);
 
@@ -22,4 +23,4 @@ void WMBClipboardIntentCopy(WMBClipboardIntent *intent);
 uint64_t WMBClipboardIntentCut(WMBClipboardIntent *intent);
 bool WMBClipboardIntentIsCurrent(const WMBClipboardIntent *intent, uint64_t ticket);
 uint64_t WMBClipboardIntentPending(const WMBClipboardIntent *intent);
-void WMBClipboardIntentFinish(WMBClipboardIntent *intent, uint64_t ticket);
+bool WMBClipboardIntentFinish(WMBClipboardIntent *intent, uint64_t ticket);

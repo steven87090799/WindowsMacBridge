@@ -15,6 +15,13 @@ public struct RemoteSourceRouter: Sendable {
     private var configuration = SourceTranslationConfiguration()
     public private(set) var processedCount: UInt64 = 0, translatedCount: UInt64 = 0
     public init() {}
+    /// Only sampled for opt-in diagnostics. Never substitute the host keyboard.
+    public func diagnosticState(for evidence: InputOriginEvidence) -> (waiting: Bool, synchronized: Bool)? {
+        guard let i = slots.firstIndex(where: { $0?.producer.processID == evidence.processID &&
+            $0?.stateID == evidence.stateID && $0?.producer.work.isCurrent == true }),
+              let stream = slots[i] else { return nil }
+        return (stream.processor.isAwaitingNeutral, stream.processor.modifiers.synchronized)
+    }
     public var nextExpiry: Double? {
         var deadline: Double?
         for slot in slots {
@@ -23,6 +30,17 @@ public struct RemoteSourceRouter: Sendable {
             deadline = min(deadline ?? candidate, candidate)
         }
         return deadline
+    }
+    /// Mixed pointer flags may include keys held on another keyboard. Only
+    /// consume the synchronized state of this exact, still-live keyboard stream.
+    public func pointerModifiers(for evidence: InputOriginEvidence, now: Double) -> Modifiers? {
+        guard !evidence.ownEvent, let index = slots.firstIndex(where: {
+            $0?.producer.processID == evidence.processID && $0?.stateID == evidence.stateID
+        }), let stream = slots[index], stream.producer.kind == .remote,
+              stream.producer.work.isCurrentWithoutWaiting, stream.frame.isCurrentWithoutWaiting,
+              now >= stream.lastEventAt, now - stream.lastEventAt < 60,
+              !stream.processor.isAwaitingNeutral, stream.processor.modifiers.synchronized else { return nil }
+        return stream.processor.modifiers.aggregate
     }
     public func hasNativeAppSwitchSession(_ evidence: InputOriginEvidence) -> Bool {
         configuration.enabled && slots.contains {
@@ -44,6 +62,16 @@ public struct RemoteSourceRouter: Sendable {
             guard var stream = slots[i] else { continue }
             let replacement = snapshot.producers.first { $0.processID == stream.producer.processID }
             if replacement != stream.producer || self.configuration != configuration {
+                let neutralPreferenceChange = self.configuration == configuration && configuration.enabled &&
+                    replacement?.identity == stream.producer.identity &&
+                    replacement?.independentFlags == stream.producer.independentFlags &&
+                    replacement?.confidence == stream.producer.confidence &&
+                    (replacement?.semantics != stream.producer.semantics ||
+                     replacement?.transport != stream.producer.transport ||
+                     replacement?.work !== stream.producer.work) &&
+                    !stream.appSwitchHeld && !stream.processor.isAwaitingNeutral &&
+                    stream.processor.modifiers.synchronized && stream.processor.modifiers.aggregate.isEmpty &&
+                    stream.processor.activePressCount == 0
                 stream.processor.drainTranslatedReleases(release)
                 if stream.appSwitchHeld { release(stream.appSwitchKey, [], self.configuration.context.processID); stream.appSwitchHeld = false }
                 // Keep the same producer's physical edges, but cancel every old
@@ -52,11 +80,12 @@ public struct RemoteSourceRouter: Sendable {
                 if !preserve { stream.processor.invalidate() }
                 stream.frame.invalidate(); stream.frame = SourceWorkGate()
                 // A changed source session also invalidates detached AX/screenshot work immediately.
-                if replacement != stream.producer { stream.producer.work.invalidate() }
+                if replacement?.work !== stream.producer.work { stream.producer.work.invalidate() }
                 guard let replacement, replacement.session == stream.producer.session,
                       replacement.kind == stream.producer.kind else { slots[i] = nil; continue }
                 stream.producer = replacement
                 configure(&stream.processor, producer: replacement, config: configuration, preservingModifiers: preserve)
+                if neutralPreferenceChange { stream.processor.reconcileNeutralHardware() }
                 slots[i] = stream
             }
         }
@@ -93,13 +122,15 @@ public struct RemoteSourceRouter: Sendable {
                   slots[i]!.processor.activePressCount > 0 || !slots[i]!.processor.modifiers.aggregate.isEmpty || slots[i]!.appSwitchHeld else { continue }
             slots[i]!.processor.drainTranslatedReleases(release)
             if slots[i]!.appSwitchHeld { release(slots[i]!.appSwitchKey, [], configuration.context.processID); slots[i]!.appSwitchHeld = false }
-            slots[i]!.processor.expireRemoteSource()
+            let independent = configuration.enabled && slots[i]!.producer.hasVerifiedGoogleFlags
+            slots[i]!.processor.expireRemoteSource(acceptsIndependentFlags: independent)
             slots[i]!.frame.invalidate(); slots[i]!.frame = SourceWorkGate()
-            slots[i]!.fresh = true
+            slots[i]!.fresh = !independent
             slots[i]!.lastEventAt = now
         }
     }
-    public mutating func process(_ original: KeyboardEvent, evidence: InputOriginEvidence, now: Double = 0) -> RoutedInputDecision {
+    public mutating func process(_ original: KeyboardEvent, evidence: InputOriginEvidence, now: Double = 0,
+        retire: (UInt16, Modifiers, Int32) -> Void = { _,_,_ in }) -> RoutedInputDecision {
         let producerIndex: Int
         switch snapshot.classify(evidence, physicalBackend: .deviceHID) {
         case .remote(let index): producerIndex = index
@@ -128,9 +159,10 @@ public struct RemoteSourceRouter: Sendable {
             slots[index]?.frame.invalidate()
             var stream = Stream(producer: producer, stateID: evidence.stateID)
             configure(&stream.processor, producer: producer, config: configuration)
-            if universalControl {
-                // UC reports its own flags and does not borrow physical keyboard
-                // modifier history, even when its first event arrives mid-chord.
+            if universalControl || producer.hasVerifiedGoogleFlags {
+                // These new streams carry their own flags. The first Ctrl
+                // edge may have passed while the producer was being resolved.
+                // Never reset a live press or a policy transition this way.
                 stream.processor.reconcileNeutralHardware()
                 stream.fresh = false
             }
@@ -174,7 +206,8 @@ public struct RemoteSourceRouter: Sendable {
            event.modifierDown == true, event.modifiers.subtracting(.fn) == side.group {
             slots[index]!.processor.reconcileNeutralHardware(); slots[index]!.fresh = false
         }
-        var decision = universalControl ? slots[index]!.processor.processIndependentSource(event) : slots[index]!.processor.process(event)
+        var decision = universalControl ? slots[index]!.processor.processIndependentSource(event, retire: retire) :
+            slots[index]!.processor.process(event, retire: retire)
         processedCount &+= 1
         if event.phase == .down && !event.isRepeat {
             if case .rewrite = decision { translatedCount &+= 1 }

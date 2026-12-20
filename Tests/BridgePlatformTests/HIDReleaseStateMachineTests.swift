@@ -19,6 +19,11 @@ private final class FakeHelper: NSObject, HIDHelperProtocol, NSXPCListenerDelega
         self.invalidReply = invalidReply; super.init(); listener.delegate = self; listener.resume() }
     var configurations: Int { lock.lock(); defer { lock.unlock() }; return configureCount }
     var stopRequests: Int { lock.lock(); defer { lock.unlock() }; return stopReplies.count }
+    var pendingConfigurations: Int { lock.lock(); defer { lock.unlock() }; return heldReplies.count }
+    func replyToConfiguration() {
+        lock.lock(); let reply = heldReplies.isEmpty ? nil : heldReplies.removeFirst(); lock.unlock()
+        reply?((try? JSONEncoder().encode(HIDStatus())) ?? Data())
+    }
     func acknowledge() {
         lock.lock()
         let replies = stopReplies, late = heldReplies
@@ -242,6 +247,50 @@ private final class FakeHelper: NSObject, HIDHelperProtocol, NSXPCListenerDelega
         var input = RuntimePolicyInput(); input.shortcutEnabled = true; input.backend = backend
         input.hidReleasePending = slot.releasePending
         var coordinator = RuntimePolicyCoordinator(); return coordinator.transition(input)
+    }
+    @Test func gracefulQuitRequiresBothStopAcknowledgementAndInputDrain() async throws {
+        let helper = FakeHelper(); defer { helper.shutdown() }
+        let liveness = FakeLiveness()
+        defer { withExtendedLifetime(liveness) {} }
+        let slot = slot(helper, liveness)
+        slot.synchronize(wanted: true); slot.active?.update(activeConfig(), active: true)
+        try await eventually { slot.active?.hasFreshVerifiedStatus == true }
+        slot.synchronize(wanted: false)
+        try await eventually { helper.stopRequests > 0 }
+        let noAck = await slot.waitForTermination(timeout: .milliseconds(30)) { true }
+        #expect(!noAck && slot.releasePending)
+        helper.acknowledge()
+        try await eventually { !slot.releasePending }
+        let noDrain = await slot.waitForTermination(timeout: .milliseconds(30)) { false }
+        #expect(!noDrain)
+        let ready = await slot.waitForTermination { true }
+        #expect(ready && slot.retiringCount == 0)
+    }
+    @Test func onlyCurrentRawConfigureReplyCanEnableDestinationTranslation() async throws {
+        let helper = FakeHelper(withholdReply: true); defer { helper.shutdown() }
+        let liveness = FakeLiveness()
+        defer { withExtendedLifetime(liveness) {} }
+        let client = client(helper, liveness)
+        var raw = activeConfig()
+        raw.physicalBackend = .deviceHID
+        var mixed = raw
+        mixed.deviceInputs = [.init(identity: "fixture", experience: .nativeMac)]
+        client.start(); client.update(mixed, active: true)
+        try await eventually { helper.pendingConfigurations == 1 }
+        #expect(!client.rawTransportReady && !mixed.destinationSemantics)
+        client.update(raw, active: true)
+        helper.replyToConfiguration()
+        try await eventually { helper.pendingConfigurations == 1 }
+        raw.awaitingRawHIDTransport = !client.rawTransportReady
+        #expect(raw.destinationSemantics && !raw.acceptsDestinationHID)
+        helper.replyToConfiguration()
+        try await eventually { client.rawTransportReady }
+        raw.awaitingRawHIDTransport = !client.rawTransportReady
+        #expect(raw.acceptsDestinationHID)
+        client.update(mixed, active: true)
+        #expect(!client.rawTransportReady)
+        client.releaseOwnership()
+        helper.acknowledge()
     }
     @Test func hidToEventTapKeepsEventTapGatedUntilAcknowledged() async throws {
         let helper = FakeHelper(); defer { helper.shutdown() }

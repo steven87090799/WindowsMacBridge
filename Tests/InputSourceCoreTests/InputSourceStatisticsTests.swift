@@ -39,6 +39,28 @@ struct InputSourceStatisticsTests {
         #expect(reopened.snapshot.failedSelections == 4)
         #expect(reopened.snapshot.previousStatisticsImported)
     }
+    @Test func interruptionBeforeLegacyMarkerDoesNotAddTheContributionAgain() {
+        let fixture = StatisticsFixture()
+        let previous = ["diagnostics.failedSelectionCount": 12]
+        fixture.store.recordFailedSelection()
+        #expect(fixture.store.importPreviousStatistics(previous))
+        fixture.defaults.removeObject(forKey: "inputSource.diagnostics.previousStatisticsMigrationCompleted")
+        let reopened = InputSourceStatisticsStore(defaults: fixture.defaults)
+        #expect(reopened.previousStatisticsMigrationCompleted)
+        #expect(!reopened.importPreviousStatistics(previous))
+        #expect(reopened.snapshot.failedSelections == 13)
+        reopened.recordFailedSelection()
+        #expect(reopened.snapshot.failedSelections == 14)
+        #expect(fixture.defaults.integer(forKey: "inputSource.diagnostics.failedSelectionCount") == 2)
+    }
+    @Test func legacyImportMarkerPreservesAlreadyCombinedTotals() {
+        let fixture = StatisticsFixture()
+        fixture.defaults.set(12, forKey: "inputSource.diagnostics.failedSelectionCount")
+        fixture.defaults.set(true, forKey: "inputSource.diagnostics.previousStatisticsImported")
+        #expect(!fixture.store.importPreviousStatistics(["diagnostics.failedSelectionCount": 12]))
+        #expect(fixture.store.snapshot.failedSelections == 12)
+        #expect(fixture.store.snapshot.previousStatisticsImported)
+    }
     @Test func recoveryHistoryIsMergedSortedAndBounded() {
         let fixture = StatisticsFixture()
         let newest = Date(timeIntervalSince1970: 100)

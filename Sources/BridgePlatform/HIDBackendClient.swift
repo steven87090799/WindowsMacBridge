@@ -2,14 +2,65 @@ import Foundation
 import HIDProtocol
 import BridgeCore
 
+/// Decode bounded metadata on the XPC queue. One main-actor wake covers a
+/// burst. Keep a protective transition before the final snapshot so that
+/// emergency pause, lost permissions and Secure Input cannot disappear.
+final class HIDStatusInbox: @unchecked Sendable {
+    struct Sample: Sendable {
+        let status: HIDStatus
+        let generation: UInt64
+        let received: TimeInterval
+    }
+    private let lock = NSLock()
+    private var protection: Sample?
+    private var latest: Sample?
+
+    static func decode(_ data: Data) -> HIDStatus? {
+        guard data.count <= 16384, let value = try? JSONDecoder().decode(HIDStatus.self, from: data),
+              value.version == HIDService.protocolVersion, value.devices.count <= 16,
+              value.devices.allSatisfy({ $0.identity.utf8.count <= 128 && $0.product.utf8.count <= 256 }) else { return nil }
+        return value
+    }
+    func offer(_ data: Data, generation: UInt64,
+               received: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        guard let value = Self.decode(data) else { return false }
+        let sample = Sample(status: value, generation: generation, received: received)
+        lock.lock(); defer { lock.unlock() }
+        let wake = latest == nil
+        if let latest {
+            guard generation > latest.generation || (generation == latest.generation && received >= latest.received) else { return false }
+            if generation != latest.generation { protection = nil }
+        }
+        if value.emergencyPaused || (protection?.status.emergencyPaused != true &&
+            (value.manualPassThrough || value.secureInput || !value.permissions || !value.driverReady)) {
+            protection = sample
+        }
+        latest = sample
+        return wake
+    }
+    func take() -> [Sample] {
+        lock.lock(); defer { lock.unlock() }
+        defer { latest = nil; protection = nil }
+        guard let latest else { return [] }
+        // Two different reports may share one clock tick. Only collapse a
+        // protective report when the final snapshot conveys the same state.
+        if let protection, protection.status != latest.status { return [protection, latest] }
+        return [latest]
+    }
+}
+
 /// NSXPCConnection retains its exported object. Keep the controller weak so a pending
 /// stop acknowledgement cannot form controller -> connection -> controller ownership.
 private final class HIDControllerReceiver: NSObject, HIDControllerProtocol, @unchecked Sendable {
     private weak var controller: HIDBackendClient?
+    private let inbox = HIDStatusInbox()
     private let identity: UUID
     init(_ controller: HIDBackendClient, identity: UUID) { self.controller = controller; self.identity = identity }
     func receiveStatus(_ data: Data, generation: UInt64) {
-        Task { @MainActor [weak controller, identity] in controller?.acceptStatus(data, generation: generation, identity: identity) }
+        guard inbox.offer(data, generation: generation) else { return }
+        Task { @MainActor [weak controller, identity, inbox] in
+            for sample in inbox.take() { controller?.acceptStatus(sample, identity: identity) }
+        }
     }
     func performAction(_ id: String, processID: Int32, generation: UInt64) {
         controller?.performAction(id, processID: processID, generation: generation)
@@ -102,6 +153,9 @@ private final class HIDConnectionLifetime: @unchecked Sendable {
     public var onOwnershipChange: (() -> Void)?
     /// A stop is in flight: the helper may still own a physical keyboard.
     public private(set) var releasePending = false
+    /// Only a reply to the current configure request proves that the helper
+    /// has stopped translating individual keyboards. Status pushes do not.
+    public private(set) var rawTransportReady = false
     /// A lease ended without proof of release (`HIDReleaseOutcome.confirmsRelease`
     /// false). Latched: no acknowledgement, late reply or new connection clears it;
     /// only an explicit engine restart (`clearUnconfirmedRelease`) does.
@@ -118,14 +172,14 @@ private final class HIDConnectionLifetime: @unchecked Sendable {
         disconnect()
     }
     private let liveness: HIDHelperLiveness
-    private var verifiedStatusAt: TimeInterval?
+    public private(set) var verifiedStatusAt: TimeInterval?
     private var permissionProbeID: UUID?
     private var permissionConnection: NSXPCConnection? { get { lifetime.permissionConnection } set { lifetime.permissionConnection = newValue } }
     private var permissionTimeout: DispatchWorkItem? { get { lifetime.permissionTimeout } set { lifetime.permissionTimeout = newValue } }
     private var permissionReply: ((Bool?) -> Void)?
     public var hasFreshVerifiedStatus: Bool {
         backendActive && configuration.enabled && connection != nil && !releasePending &&
-            verifiedStatusAt != nil
+            verifiedStatusAt.map { ProcessInfo.processInfo.systemUptime - $0 < 30 } == true
     }
     public var hasOwnership: Bool { lifetime.active != nil || lifetime.stopping != nil }
     private var stopTimeout: DispatchSourceTimer? { get { lifetime.stopTimeout } set { lifetime.stopTimeout = newValue } }
@@ -169,6 +223,9 @@ private final class HIDConnectionLifetime: @unchecked Sendable {
         let previous = configuration
         let wasActive = backendActive
         let effectiveEnabled = engine.enabled && active
+        if !effectiveEnabled || !engine.destinationSemantics || !previous.transportOnly {
+            rawTransportReady = false
+        }
         let changed = configuration.processID != engine.context.processID || configuration.bundleID != engine.context.bundleID ||
             hostGeneration != engine.generation || configuration.keyboardScope != engine.keyboardScope ||
             configuration.transportOnly != engine.destinationSemantics ||
@@ -213,6 +270,14 @@ private final class HIDConnectionLifetime: @unchecked Sendable {
         configuration.modifierEpoch = engine.runtimePolicy?.modifierEpoch
         configuration.actionGeneration = actionEpoch
         configuration.restartToken = engine.restartToken
+        if effectiveEnabled && !configuration.valid {
+            configuration.enabled = false
+            disconnect()
+            status = HIDStatus()
+            status.state = "等待有效前景 App 與鍵盤設定，已停止要求擷取。"
+            onOwnershipChange?()
+            return
+        }
         if configuration.transportOnly && previous.sameCapturePolicy(as: configuration) {
             configuration.generation = generation
         } else { generation = engine.generation; configuration.generation = generation }
@@ -223,8 +288,11 @@ private final class HIDConnectionLifetime: @unchecked Sendable {
         } else if started && changed { tick() }
     }
     public func stop() {
-        if let id = permissionProbeID { finishPermissionProbe(id, grant: nil) }
+        cancelPermissionProbe()
         started = false; backendActive = false; disconnect()
+    }
+    public func cancelPermissionProbe() {
+        if let id = permissionProbeID { finishPermissionProbe(id, grant: nil) }
     }
     public func requestInputAccess() {
         checkInputAccess(request: true) { _ in }
@@ -276,6 +344,7 @@ private final class HIDConnectionLifetime: @unchecked Sendable {
     private func disconnect(transportLost: Bool = false) {
         verifiedStatusAt = nil
         requestTimeout?.cancel(); requestTimeout = nil; inFlight = false
+        rawTransportReady = false
         guard let lease = lifetime.active else { return }
         lifetime.active = nil
         lease.connection.invalidationHandler = nil; lease.connection.interruptionHandler = nil
@@ -364,14 +433,31 @@ private final class HIDConnectionLifetime: @unchecked Sendable {
         guard pid > 0, lease.helperPID != pid else { return }
         lease.helperPID = pid; lease.helperBirth = liveness.startTime(pid)
     }
-    fileprivate func acceptStatus(_ data: Data, generation: UInt64, identity: UUID) {
+    fileprivate func acceptStatus(_ sample: HIDStatusInbox.Sample, identity: UUID) {
         guard connectionIdentity == identity, backendActive, !releasePending,
-              generation == configuration.generation, data.count <= 16384,
-              let value = try? JSONDecoder().decode(HIDStatus.self, from: data), value.version == HIDService.protocolVersion,
-              value.devices.count <= 16, value.devices.allSatisfy({ $0.identity.utf8.count <= 128 && $0.product.utf8.count <= 256 }) else { return }
-        status = value; verifiedStatusAt = ProcessInfo.processInfo.systemUptime; onOwnershipChange?()
+              configuration.enabled, sample.generation == configuration.generation,
+              sample.received >= (verifiedStatusAt ?? 0) else { return }
+        status = sample.status; verifiedStatusAt = sample.received; onOwnershipChange?()
     }
     public nonisolated func receiveStatus(_ data: Data, generation: UInt64) {}
+    static func captureRequest(for configuration: HIDConfiguration) -> HIDConfiguration {
+        var captureConfiguration = configuration
+        captureConfiguration.finderPermanentDeleteEnabled = false
+        captureConfiguration.altF4Enabled = false; captureConfiguration.finderBrightnessEnterEnabled = false
+        captureConfiguration.screenshotEnabled = false
+        // Screenshots belong to the receiving tap. Keep the legacy wire
+        // enum for an already-installed, older helper.
+        if captureConfiguration.printScreenBehavior == .passThrough {
+            captureConfiguration.printScreenBehavior = .snipping
+        }
+        captureConfiguration.winSettingsEnabled = false
+        // Win is now Option. Preserve Option+Tab for the receiving processor
+        // when it owns shortcut translation. An unmarked Ctrl+Up report from
+        // the helper would be indistinguishable from paragraph navigation.
+        // Per-device translation has no receiving owner and keeps its mapping.
+        if captureConfiguration.transportOnly { captureConfiguration.winTaskViewEnabled = false }
+        return captureConfiguration
+    }
     private func tick() {
         guard backendActive, configuration.enabled, !releasePending, !releaseUnconfirmed, configurationFailures < 3 else { return }
         let now = ProcessInfo.processInfo.systemUptime
@@ -380,6 +466,14 @@ private final class HIDConnectionLifetime: @unchecked Sendable {
             return
         }
 
+        let captureConfiguration = Self.captureRequest(for: configuration)
+        guard captureConfiguration.valid, let data = try? JSONEncoder().encode(captureConfiguration), data.count <= 8192 else {
+            configuration.enabled = false
+            disconnect(); status = HIDStatus()
+            status.state = "進階設定無效或超出傳輸上限，已停止要求擷取。"
+            onOwnershipChange?()
+            return
+        }
         if lifetime.active == nil {
             let next = connectionFactory()
             let lease = HIDLease(next)
@@ -397,12 +491,7 @@ private final class HIDConnectionLifetime: @unchecked Sendable {
         }
         // Per-device translation can emit keyboard equivalents, including Finder's
         // search and tabs. App actions still require verified receiving-side input.
-        var captureConfiguration = configuration
-        captureConfiguration.finderPermanentDeleteEnabled = false
-        captureConfiguration.altF4Enabled = false; captureConfiguration.finderBrightnessEnterEnabled = false
-        captureConfiguration.screenshotEnabled = false
-        captureConfiguration.winSettingsEnabled = false
-        guard let lease = lifetime.active, let data = try? JSONEncoder().encode(captureConfiguration), data.count <= 8192 else { return }
+        guard let lease = lifetime.active else { return }
         let connection = lease.connection, connectionIdentity = lease.identity
         sentAt = now; inFlight = true
         lease.configureSent = true
@@ -426,17 +515,23 @@ private final class HIDConnectionLifetime: @unchecked Sendable {
             }
         } as? HIDHelperProtocol
         proxy?.configure(data) { @Sendable [weak self] data in
+            let received = ProcessInfo.processInfo.systemUptime
+            let value = HIDStatusInbox.decode(data)
             Task { @MainActor in
                 guard let self, self.connectionIdentity == connectionIdentity else { return }
                 self.inFlight = false; self.requestTimeout?.cancel(); self.requestTimeout = nil
                 if let active = self.lifetime.active, active.identity == connectionIdentity { self.recordHelper(active) }
                 guard self.backendActive, sentGeneration == self.generation, sentActionEpoch == self.actionEpoch else { self.tick(); return }
-                guard data.count <= 16384, let status = try? JSONDecoder().decode(HIDStatus.self, from: data),
-                      status.version == HIDService.protocolVersion, status.devices.count <= 16,
-                      status.devices.allSatisfy({ $0.identity.utf8.count <= 128 && $0.product.utf8.count <= 256 }) else { self.configurationFailed(); return }
+                guard let status = value else { self.configurationFailed(); return }
                 self.configurationFailures = 0
+                let readinessChanged = self.rawTransportReady != self.configuration.transportOnly
+                self.rawTransportReady = self.configuration.transportOnly
+                guard received >= (self.verifiedStatusAt ?? 0) else {
+                    if readinessChanged { self.onOwnershipChange?() }
+                    return
+                }
                 self.status = status
-                self.verifiedStatusAt = ProcessInfo.processInfo.systemUptime
+                self.verifiedStatusAt = received
                 self.onOwnershipChange?()
                 if sentGeneration != self.generation { self.tick() }
             }

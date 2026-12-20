@@ -5,6 +5,30 @@ import BridgeCore
 @testable import BridgePlatform
 
 struct RemoteAdapterTests {
+    @MainActor @Test func explicitViewerHandoffRevokesOnlyTheMatchingHostAndRetainsItsSettings() throws {
+        let current = RemoteProducer(processID: 42, identity: "host", session: 9, revision: 1,
+            transport: .googleRemoteDesktop, confidence: .known, semantics: .automatic, independentFlags: true)
+        let other = RemoteProducer(processID: 43, identity: "host", session: 10, revision: 1,
+            transport: .googleRemoteDesktop, confidence: .known, independentFlags: true)
+        let status = RemoteSourceStatus(identity: "host", displayName: "fixture", processID: 42, session: 9,
+            transport: .googleRemoteDesktop, confidence: .known, semantics: .automatic, observedInput: true, learned: false)
+        var router = RemoteSourceRouter(), config = SourceTranslationConfiguration()
+        config.enabled = true; config.layoutSupported = true
+        config.context = .init(processID: 101, mode: .macOS)
+        router.update(.init(producers: [current, other]), configuration: config)
+        let input = InputOriginEvidence(processID: 42, stateID: 2)
+        let first = router.process(.init(.down, keyCode: 8, modifiers: .control), evidence: input)
+        _ = router.process(.init(.up, keyCode: 8), evidence: input)
+        #expect(first.validity?.isCurrent == true)
+        #expect(RemoteSourceRegistry.replacingWork(of: other, for: status, revision: 2) == nil)
+        let replacement = try #require(RemoteSourceRegistry.replacingWork(of: current, for: status, revision: 2))
+        #expect(other.work.isCurrent && first.validity?.isCurrent == false)
+        #expect(replacement.work.isCurrent && replacement.hasVerifiedGoogleFlags && replacement.semantics == .automatic)
+        router.update(.init(producers: [replacement, other]), configuration: config)
+        let next = router.process(.init(.down, keyCode: 8, modifiers: .control), evidence: input)
+        #expect(next.decision == .rewrite(keyCode: 8, modifiers: .command, ruleID: "windows.copy"))
+        #expect(first.validity != next.validity)
+    }
     @Test func asyncSourceValidationChecksLiveBirthWithoutWaitingForRegistryTick() throws {
         let pid = ProcessInfo.processInfo.processIdentifier
         let birth = try #require(RemoteProcessResolver.birth(pid))
@@ -29,6 +53,30 @@ struct RemoteAdapterTests {
         host.signatureValid = true; host.teamID = "other"
         #expect(RemoteAdapterCatalog.classify(host).confidence != .known)
     }
+    @Test func rediscoveryOnlyPromotesTheSameNowVerifiedGoogleHost() throws {
+        let previous = RemoteProcessIdentity(pid: 31, birth: 10, path: "/fixture/remoting_me2me_host",
+                                             signingID: "", teamID: "", signatureValid: false)
+        var verified = previous
+        verified.signingID = "com.google.chromeremotedesktop.me2me-host"
+        verified.teamID = "EQHXZ8M8AV"
+        verified.signatureValid = true
+        let adapter = try #require(RemoteAdapterCatalog.verifiedUpgrade(from: previous, to: verified))
+        #expect(adapter.transport == .googleRemoteDesktop && adapter.independentFlags)
+        #expect(RemoteAdapterCatalog.verifiedUpgrade(from: verified, to: verified) == nil)
+        var other = verified; other.pid += 1
+        #expect(RemoteAdapterCatalog.verifiedUpgrade(from: previous, to: other) == nil)
+        other = verified; other.birth += 1
+        #expect(RemoteAdapterCatalog.verifiedUpgrade(from: previous, to: other) == nil)
+        other = verified; other.path = "/fixture/Chrome"
+        #expect(RemoteAdapterCatalog.verifiedUpgrade(from: previous, to: other) == nil)
+        other = verified; other.signatureValid = false
+        #expect(RemoteAdapterCatalog.verifiedUpgrade(from: previous, to: other) == nil)
+        other = verified; other.teamID = "OTHER"
+        #expect(RemoteAdapterCatalog.verifiedUpgrade(from: previous, to: other) == nil)
+        other = verified; other.signingID = "com.google.Chrome"
+        #expect(RemoteAdapterCatalog.verifiedUpgrade(from: previous, to: other) == nil)
+    }
+
     @Test func appleScreenSharingHostIsDiscoveredWithoutTrustingClientKeySemantics() {
         let path = "/System/Library/CoreServices/RemoteManagement/ScreensharingAgent.bundle/Contents/MacOS/ScreensharingAgent"
         let host = RemoteProcessIdentity(pid: 42, birth: 1, path: path,
@@ -64,11 +112,12 @@ struct RemoteAdapterTests {
     @Test func learningIsArmedForOneSourceAndDoesNotStoreTyping() {
         let inbox = RemoteCalibrationInbox()
         inbox.arm(identity: "remoteA", processID: 42, session: 9)
-        inbox.observe(processID: 43, key: 8, phase: .down, flags: .control, repeatKey: false)
+        #expect(!inbox.observe(processID: 43, key: 8, phase: .down, flags: .control, repeatKey: false))
         #expect(inbox.take() == nil)
         inbox.observe(processID: 42, key: 0, phase: .down, flags: [], repeatKey: false)
         #expect(inbox.take() == nil)
-        inbox.observe(processID: 42, key: 8, phase: .down, flags: .command, repeatKey: false)
+        #expect(!inbox.observe(processID: 42, key: 8, phase: .down, flags: .command, repeatKey: true))
+        #expect(inbox.observe(processID: 42, key: 8, phase: .down, flags: .command, repeatKey: false))
         let learned = inbox.take()
         #expect(learned?.identity == "remoteA" && learned?.semantics == .alreadyTranslated && learned?.session == 9)
         inbox.observe(processID: 42, key: 8, phase: .down, flags: .control, repeatKey: false)

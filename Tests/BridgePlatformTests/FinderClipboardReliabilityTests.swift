@@ -43,7 +43,7 @@ private final class ClipboardDeadlineClock: @unchecked Sendable {
         #expect(!dispatcher.hasPendingWork)
     }
 
-    @Test func expiredFileMoveRequestStillPerformsOrdinaryPasteWhileItsContextIsCurrent() async throws {
+    @Test func expiredCutAndPasteCannotPasteThePreviousClipboard() async throws {
         let clock = ClipboardDeadlineClock(), board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
         var output: [Modifiers] = []
@@ -55,7 +55,7 @@ private final class ClipboardDeadlineClock: @unchecked Sendable {
         #expect(dispatcher.submit(.finder(.paste), context: context))
         clock.expire()
         try await wait(dispatcher)
-        #expect(output == [.command] && !dispatcher.hasPendingFinderCut)
+        #expect(output.isEmpty && !dispatcher.hasPendingFinderCut)
     }
 
     @Test func pasteDoesNotWaitForAnUnrelatedSystemAppToLaunch() async throws {
@@ -80,7 +80,7 @@ private final class ClipboardDeadlineClock: @unchecked Sendable {
     }
 
     @Test(arguments: [false, true])
-    func focusLookupThatOutlastsPasteDeadlineCopiesOnlyIfStillAllowed(cancelled: Bool) async throws {
+    func focusLookupThatOutlastsPasteDeadlineNeverPastes(cancelled: Bool) async throws {
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
         let focus = DeferredClipboardFinderFocus(), clock = ClipboardDeadlineClock()
@@ -105,7 +105,7 @@ private final class ClipboardDeadlineClock: @unchecked Sendable {
         if cancelled { dispatcher.cancelPending(disable: true) }
         await focus.finish(.folder)
         try await wait(dispatcher)
-        #expect(output == (cancelled ? [.command] : [.command, .command]))
+        #expect(output == [.command])
         #expect(!dispatcher.hasPendingFinderCut)
     }
 
@@ -232,7 +232,7 @@ private final class ClipboardDeadlineClock: @unchecked Sendable {
         #expect(dispatcher.submit(.finder(.paste), context: context))
         try await wait(dispatcher)
         let paste: Modifiers = destination == .folder ? [.command, .option] : .command
-        #expect(output == [.command, paste])
+        #expect(output == (destination == .unknown ? [.command] : [.command, paste]))
         #expect(!dispatcher.hasPendingFinderCut)
     }
 
@@ -314,8 +314,105 @@ private final class ClipboardDeadlineClock: @unchecked Sendable {
         try await pasteAfterCut(from: nil, by: remote)
         #expect(output.last == .command)
         try await pasteAfterCut(from: nil, by: nil) { dispatcher.cancelLocalPending() }
-        #expect(output.last == .command)
+        #expect(output.last == .command && !dispatcher.hasPendingFinderCut)
         try await pasteAfterCut(from: remote, by: nil) { origin.invalidate() }
-        #expect(output.last == .command)
+        #expect(output.last == .command && !dispatcher.hasPendingFinderCut)
+        #expect(output.count == 9, "Only the cut was emitted for each invalidated source")
+    }
+
+    @Test(arguments: [false, true])
+    func copyOrClipboardWriteWhileAwaitingPasteInvalidatesTheTicket(copy: Bool) async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let focus = DeferredClipboardFinderFocus()
+        var output: [UInt16] = []
+        let dispatcher = ShortcutActionDispatcher(marker: 1, authorization: { _ in true }, clock: { 0 },
+            keyEmitter: { key, _, _ in
+                output.append(key)
+                if key == 8 { board.declareTypes([.fileURL], owner: nil); board.setString("file:///one", forType: .fileURL) }
+                return true
+            }, finderPasteboard: { board }, finderFocus: { _ in await focus.read() },
+            finderSelection: { [URL(fileURLWithPath: "/one")] })
+        dispatcher.update(context: context, enabled: true, finderEnabled: true)
+        #expect(dispatcher.submit(.finder(.cut), context: context))
+        for _ in 0..<500 { if await focus.ready { break }; try await Task.sleep(for: .milliseconds(2)) }
+        await focus.finish(.files); try await wait(dispatcher)
+        #expect(dispatcher.submit(.finder(.paste), context: context))
+        for _ in 0..<500 { if await focus.ready { break }; try await Task.sleep(for: .milliseconds(2)) }
+        #expect(await focus.ready)
+        if copy { dispatcher.observeNativeCopy() } else { board.clearContents() }
+        await focus.finish(.folder); try await wait(dispatcher)
+        #expect(output == [8] && !dispatcher.hasPendingFinderCut)
+    }
+
+    @Test(arguments: [3, 4])
+    func changedBoardBeforeOrAfterMoveDigestCheckCancelsPaste(at check: Int) async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        var output: [UInt16] = []
+        // Paste checks the request on dequeue, after focus, before the
+        // background digest read and again inside emit before posting.
+        var checks: Int?
+        let dispatcher = ShortcutActionDispatcher(marker: 1, authorization: { _ in
+            if let count = checks {
+                checks = count + 1
+                if checks == check {
+                    board.declareTypes([.fileURL], owner: nil)
+                    board.setString("file:///two", forType: .fileURL)
+                }
+            }
+            return true
+        }, clock: { 0 }, keyEmitter: { key, _, _ in
+            output.append(key)
+            if key == 8 {
+                board.declareTypes([.fileURL], owner: nil)
+                board.setString("file:///one", forType: .fileURL)
+            }
+            return true
+        }, finderPasteboard: { board }, finderFocus: { _ in .files },
+            finderSelection: { [URL(fileURLWithPath: "/one")] })
+        dispatcher.update(context: context, enabled: true, finderEnabled: true)
+        #expect(dispatcher.submit(.finder(.cut), context: context))
+        try await wait(dispatcher)
+        #expect(dispatcher.hasPendingFinderCut)
+        checks = 0
+        #expect(dispatcher.submit(.finder(.paste), context: context))
+        try await wait(dispatcher)
+        #expect((checks ?? 0) >= check)
+        #expect(output == [8] && !dispatcher.hasPendingFinderCut)
+    }
+
+    @Test func deleteSubmittedBeforeCopyAcknowledgementRetiresOnlyOlderCut() async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        var output: [UInt16] = []
+        let dispatcher = ShortcutActionDispatcher(marker: 1, authorization: { _ in true }, clock: { 0 },
+            keyEmitter: { key, _, _ in output.append(key); return true },
+            finderPasteboard: { board }, finderFocus: { _ in .files },
+            finderSelection: { [URL(fileURLWithPath: "/one")] })
+        dispatcher.update(context: context, enabled: true, finderEnabled: true)
+        #expect(dispatcher.submit(.finder(.cut), context: context))
+        for _ in 0..<500 where output.isEmpty { try await Task.sleep(for: .milliseconds(2)) }
+        #expect(dispatcher.submit(.finder(.trash), context: context))
+        #expect(!dispatcher.hasPendingFinderCut)
+        board.declareTypes([.fileURL], owner: nil); board.setString("file:///one", forType: .fileURL)
+        try await wait(dispatcher)
+        #expect(output == [8, 51] && !dispatcher.hasPendingFinderCut)
+    }
+
+    @Test(arguments: [FinderFocus.text, .files, .unknown])
+    func ctrlDRespectsTheOriginalTrigger(focus: FinderFocus) async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        var output: [Shortcut] = []
+        let dispatcher = ShortcutActionDispatcher(marker: 1, authorization: { _ in true }, clock: { 0 },
+            keyEmitter: { key, flags, _ in output.append(.init(keyCode: key, modifiers: flags)); return true },
+            finderPasteboard: { board }, finderFocus: { _ in focus })
+        dispatcher.update(context: context, enabled: true, finderEnabled: true)
+        #expect(dispatcher.submit(.finder(.trash), context: context, ruleID: "finder.deleteCtrlD"))
+        try await wait(dispatcher)
+        let expected: [Shortcut] = focus == .text ? [.init(keyCode: 2, modifiers: .control)] :
+            focus == .files ? [.init(keyCode: 51, modifiers: .command)] : []
+        #expect(output == expected)
     }
 }

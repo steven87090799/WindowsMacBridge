@@ -122,6 +122,38 @@ struct MouseSelectionTests {
         #expect(!EventRewriter.isGeneratedByBridge(native))
     }
 
+    @Test func mixedRemotePointerRequiresItsOwnLiveControlEdgeButStillPairsEarlyRelease() throws {
+        for transport: RemoteTransport in [.vnc, .generic] {
+            var rewriter = MouseSelectionRewriter(), config = configuration()
+            let host = RemoteProducer(processID: 42, identity: "host", session: 1, revision: 1,
+                transport: transport, confidence: transport == .vnc ? .known : .unknown,
+                semantics: transport == .vnc ? .automatic : .windows, independentFlags: false)
+            config.inputRouting = .init(producers: [host])
+            var router = RemoteSourceRouter(), route = SourceTranslationConfiguration()
+            route.enabled = true; route.layoutSupported = true; route.context = config.context
+            router.update(config.inputRouting, configuration: route)
+            let origin = InputOriginEvidence(processID: 42, stateID: -1)
+            let click = try event(.leftMouseDown, pid: 42, state: -1)
+            #expect(!apply(click, to: &rewriter, config: config))
+            _ = router.process(.init(.flagsChanged, keyCode: 59, modifiers: .control,
+                                     modifierSide: .leftControl, modifierDown: true), evidence: origin, now: 1)
+            #expect(router.pointerModifiers(for: .init(processID: 42, stateID: 0), now: 2) == nil)
+            #expect(router.pointerModifiers(for: origin, now: 61) == nil)
+            let ownFlags = router.pointerModifiers(for: origin, now: 2)
+            #expect(ownFlags == .control)
+            let translated = rewriter.apply(to: click, origin: .remote(0), configuration: config,
+                                              active: true, sourceModifiers: ownFlags)
+            #expect(translated)
+            #expect(click.flags == .maskCommand)
+            _ = router.process(.init(.flagsChanged, keyCode: 59, modifiers: [],
+                                     modifierSide: .leftControl, modifierDown: false), evidence: origin, now: 3)
+            let release = try event(.leftMouseUp, flags: [], pid: 42, state: -1)
+            #expect(apply(release, to: &rewriter, config: config) && release.flags == .maskCommand)
+            host.work.invalidate()
+            #expect(router.pointerModifiers(for: origin, now: 4) == nil)
+        }
+    }
+
     @Test func windowsGoogleRemoteCtrlClickUsesItsOwnPointerFlags() throws {
         var rewriter = MouseSelectionRewriter(), config = configuration()
         config.inputRouting = InputRoutingSnapshot(producers: [producer()])
@@ -146,6 +178,25 @@ struct MouseSelectionTests {
         #expect(!apply(next, to: &rewriter, config: config) && next.flags.isEmpty)
         #expect(!apply(try event(.leftMouseUp), to: &rewriter, config: config))
     }
+    @Test func missingIntermediateDragRecipientNeverTransfersOrRewritesAnUnverifiedDrop() throws {
+        for shift in [false, true] {
+            let flags: CGEventFlags = shift ? [.maskControl, .maskShift] : .maskControl
+            let expected: CGEventFlags = shift ? [.maskCommand, .maskAlternate] : .maskAlternate
+            for target: Int64 in [0, 100, 200] {
+                var rewriter = MouseSelectionRewriter(), config = configuration()
+                config.recipients[200] = .init(processID: 200, bundleID: "other", mode: .macOS)
+                #expect(apply(try event(.leftMouseDown, flags: flags), to: &rewriter, config: config))
+                let missing = try event(.leftMouseDragged, flags: flags, target: 0)
+                #expect(!apply(missing, to: &rewriter, config: config) && missing.flags == flags)
+                let up = try event(.leftMouseUp, flags: [], target: target)
+                let handled = apply(up, to: &rewriter, config: config)
+                #expect(handled == (target == 100))
+                #expect(up.flags == (target == 100 ? expected : []))
+                #expect(!apply(try event(.leftMouseUp, flags: []), to: &rewriter, config: config))
+            }
+        }
+    }
+
     @Test func finderCtrlDragCopiesAndCtrlShiftDragMakesAliasInsteadOfMoving() throws {
         for shift in [false, true] {
             var rewriter = MouseSelectionRewriter()

@@ -1,6 +1,4 @@
 #!/bin/bash
-set -euo pipefail
-/usr/bin/osascript <<'APPLESCRIPT'
-do shell script "/bin/launchctl bootout system/local.WindowsMacBridge.HIDHelper" with administrator privileges
-APPLESCRIPT
-echo 'HID helper 已停止；裝置擷取已解除。下次啟用需重新執行 Install.command。'
+# Legacy loose scripts cannot prove the publisher of an administrator payload.
+echo '舊版獨立指令已停用。請使用已驗證的正式版 WindowsMacBridge 進階設定，或從選單列正常結束。' >&2
+exit 77

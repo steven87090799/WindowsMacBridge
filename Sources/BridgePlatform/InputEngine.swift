@@ -33,6 +33,8 @@ public struct EngineConfiguration: Equatable, Sendable {
     public var physicalBackend: InputBackend = .eventTap
     public var inputRouting = InputRoutingSnapshot()
     public var deviceInputs: [DeviceInputPreference] = []
+    public var awaitingRawHIDTransport = false
+    public var acceptsDestinationHID: Bool { destinationSemantics && !awaitingRawHIDTransport }
     public var hostAllowsTranslation: Bool {
         physicalBackend != .deviceHID || runtimePolicy?.input.manualPassThrough != true
     }
@@ -97,6 +99,8 @@ private final class EngineMailbox: @unchecked Sendable {
     var revision: UInt64 = 0
     var status = EngineStatus()
     var stopping = false
+    var drainedRevision: UInt64?
+    var finished = false
     var runLoop: CFRunLoop?
     var maintenanceSource: CFRunLoopSource?
     /// A lifecycle/host request: re-read permissions now, not on the key-edge budget.
@@ -171,7 +175,8 @@ public final class InputEngine: @unchecked Sendable {
 
     private func requestRecipient(_ pid: Int32, keyboard: Bool) {
         let now = ProcessInfo.processInfo.systemUptime
-        guard pid > 0, !recentRecipients.contains(where: { $0.0 == pid && now - $0.1 < 0.5 }),
+        let interval = configuration.recipients[pid] == nil ? 0.5 : 10.0
+        guard pid > 0, !recentRecipients.contains(where: { $0.0 == pid && now - $0.1 < interval }),
               recipientInbox.observe(pid, isKeyboard: keyboard) else { return }
         recentRecipients[nextRecipient] = (pid, now)
         nextRecipient = (nextRecipient + 1) % recentRecipients.count
@@ -202,6 +207,8 @@ public final class InputEngine: @unchecked Sendable {
     // Physical fallback + 16 incoming-source ledgers and their app-switch modifiers.
     private var releases = [(UInt16, Modifiers, Int32)?](repeating: nil, count: 17 * 128 + 17)
     private var releaseCount = 0
+    private var policyReadable = true
+    private var actionAuthority = SourceWorkGate()
 
     public init() {
         let marker = EventRewriter.generatedEventMarker
@@ -211,14 +218,43 @@ public final class InputEngine: @unchecked Sendable {
         _ = RuleEngine.browserCommandAlt; _ = RuleEngine.finderCommandAlt; _ = RuleEngine.finderExtras
         _ = RuleEngine.textNavigation; _ = RuleEngine.system; _ = RuleEngine.systemExtras
     }
+    @MainActor public func setScreenshotFocusHandler(_ handler: @escaping @MainActor () -> Void) {
+        actions.onFocusChange = handler
+    }
+    @MainActor public func bindScreenshotFocus(to manager: ScreenshotManager) {
+        manager.bindCaptureTarget(actions)
+        setScreenshotFocusHandler { [weak manager] in manager?.focusChanged() }
+    }
     @MainActor public func setScreenshotHandler(_ handler: @escaping @MainActor @Sendable (ScreenshotKind, SourceWorkToken?) -> Void) {
         actions.onScreenshot = handler
     }
-    @MainActor public func observeActiveWindow(processID: Int32) {
-        actions.observeActiveWindow(processID: processID)
+    @MainActor public func observeActiveWindow(processID: Int32, finder: Bool = false) {
+        actions.observeActiveWindow(processID: processID, finder: finder)
     }
     /// Invoke once per instance, by the owning lifecycle coordinator.
-    public func start() { Thread { [self] in run() }.start() }
+    public func start() {
+        Thread { [self] in
+            run()
+            mailbox.lock.lock(); mailbox.finished = true; mailbox.lock.unlock()
+        }.start()
+    }
+    /// The disabled policy must have actually reached the input thread.
+    /// A snapshot from an older pause is not a shutdown acknowledgement.
+    public var hasDrainedInput: Bool {
+        mailbox.lock.lock(); defer { mailbox.lock.unlock() }
+        return mailbox.finished || (mailbox.drainedRevision == mailbox.revision && !mailbox.configuration.needsEventTap)
+    }
+    private var finished: Bool {
+        mailbox.lock.lock(); defer { mailbox.lock.unlock() }
+        return mailbox.finished
+    }
+    public func stopAndWait() async {
+        stop()
+        let limit = ContinuousClock.now.advanced(by: .milliseconds(500))
+        while !finished && ContinuousClock.now < limit {
+            do { try await Task.sleep(for: .milliseconds(10)) } catch { return }
+        }
+    }
     public func update(_ configuration: EngineConfiguration) {
         mailbox.lock.lock()
         let previous = mailbox.configuration
@@ -239,7 +275,8 @@ public final class InputEngine: @unchecked Sendable {
         if cancel || previous.runtimePolicy != configuration.runtimePolicy { mailbox.authorizationCheckRequested = true }
         mailbox.lock.unlock()
         if cancel { actions.cancelPending() }
-        else if previous.deviceInputs != configuration.deviceInputs { actions.cancelLocalPending() }
+        else if previous.deviceInputs != configuration.deviceInputs ||
+            previous.acceptsDestinationHID != configuration.acceptsDestinationHID { actions.cancelLocalPending() }
         wake()
     }
     public func snapshot() -> EngineStatus {
@@ -307,27 +344,58 @@ public final class InputEngine: @unchecked Sendable {
         CFRunLoopSourceInvalidate(source)
         maintenanceSource = nil
         destroyTap()
-        actions.update(context: .init(), enabled: false)
+        actionAuthority.invalidate()
+        actions.update(context: .init(), enabled: false, waitForLock: true)
     }
 
     private func readConfiguration(waitingForMailbox: Bool) {
         if waitingForMailbox { mailbox.lock.lock() }
-        else if !mailbox.lock.try() { requestInputTick(); return }
+        else if !mailbox.lock.try() {
+            policyReadable = false
+            requestInputTick(); return
+        }
+        policyReadable = true
         guard revision != mailbox.revision else { mailbox.lock.unlock(); return }
         let next = mailbox.configuration
         revision = mailbox.revision
         mailbox.lock.unlock()
 
-        let deviceChanged = configuration.deviceInputs != next.deviceInputs
+        let deviceChanged = configuration.deviceInputs != next.deviceInputs ||
+            configuration.acceptsDestinationHID != next.acceptsDestinationHID
         let pointerSourcesChanged = configuration.inputRouting.producers != next.inputRouting.producers
         let deliveryChanged = configuration.destinationSemantics != next.destinationSemantics
-        let preserveModifiers = next.preservesModifiers(from: configuration)
+        let oldTarget = deliveryContext ?? configuration.context
+        let refreshed = DestinationSemanticPolicy.context(target: oldTarget.processID, foreground: next.context,
+                                                          recipients: next.recipients)
+        // A formerly known recipient can disappear before its PID is reused.
+        // The provisional clipboard-only context cannot accept that process's up.
+        let lostIdentity = refreshed?.clipboardOnly == true && configuration.recipients[oldTarget.processID] != nil
+        let replaced = lostIdentity || refreshed?.replacesProcess(oldTarget) == true
+        let recipientChanged = deliveryContext != nil && configuration.context == next.context && refreshed != oldTarget
+        let preserveModifiers = !replaced && (next.preservesModifiers(from: configuration) || recipientChanged &&
+            configuration.generation == next.generation && !deviceChanged)
         if deviceChanged {
             mouseSelection.invalidate()
         } else if pointerSourcesChanged {
             mouseSelection.reconcileSources(from: configuration.inputRouting, to: next.inputRouting)
         }
+        if replaced {
+            queueReleases()
+            // A key-up intended for the deceased process cannot be posted to
+            // the new occupant. Global app-switch modifier cleanup still runs.
+            for i in 0..<releaseCount {
+                if let (key, _, pid) = releases[i], key != 54, key != 55, pid == oldTarget.processID {
+                    releases[i] = nil
+                    status.suppressedReleases &+= 1
+                }
+            }
+            processor.invalidate()
+            actionEpoch &+= 1
+        } else if recipientChanged {
+            queueReleases(invalidateRemote: false, invalidateMouse: false)
+        }
         if configuration.context != next.context { deliveryContext = nil }
+        else if recipientChanged { deliveryContext = refreshed }
         configuration = next
 
         if configuration.restartToken != lastRestart || configuration.sessionActive != lastSessionActive {
@@ -393,7 +461,7 @@ public final class InputEngine: @unchecked Sendable {
         releaseCount = 0
     }
 
-    private func configureProcessor(preservingModifiersOnAppChange: Bool = false) {
+    private func configureProcessor(preservingModifiersOnAppChange: Bool = false, maintenance: Bool = false) {
         let scopeSupported = configuration.physicalBackend != .eventTap || BackendCapabilities.eventTap.supports(configuration.keyboardScope, preferences: configuration.deviceInputs)
         status.backendIssue = !scopeSupported ? "指定鍵盤範圍／Native Mac 偏好需要裝置 HID；備援已停止實體快捷鍵翻譯，遠端來源保持獨立。" :
             configuration.physicalBackend == .deviceHID && !configuration.destinationSemantics ?
@@ -403,7 +471,7 @@ public final class InputEngine: @unchecked Sendable {
             status.fault == nil && !status.emergencyPaused && scopeSupported
         let recipientContext = deliveryContext ?? configuration.context
         processor.configure(context: recipientContext,
-                            enabled: active && (configuration.physicalBackend == .eventTap || configuration.destinationSemantics), layoutSupported: configuration.layoutSupported,
+                            enabled: active && (configuration.physicalBackend == .eventTap || configuration.acceptsDestinationHID), layoutSupported: configuration.layoutSupported,
                             controlsEnabled: active && configuration.physicalBackend == .eventTap, finderEnabled: configuration.finderEnabled,
                             finderPermanentDeleteEnabled: configuration.finderPermanentDeleteEnabled,
                             textNavigationEnabled: configuration.textNavigationEnabled,
@@ -436,11 +504,17 @@ public final class InputEngine: @unchecked Sendable {
             guard releaseCount < releases.count else { status.suppressedReleases &+= 1; return }
             releases[releaseCount] = (key, flags, pid); releaseCount += 1
         }
-        _ = actions.update(context: configuration.context,
+        let applied = actions.update(context: configuration.context,
                            enabled: sourcePolicy.enabled && !processor.manualPassThrough,
                            finderEnabled: configuration.finderEnabled,
                            finderPermanentDeleteEnabled: configuration.finderPermanentDeleteEnabled,
-                           epoch: actionEpoch)
+                           epoch: actionEpoch, waitForLock: maintenance)
+        if !applied {
+            actionAuthority.invalidate()
+            requestInputTick()
+        } else if maintenance && !actionAuthority.isCurrent {
+            actionAuthority = SourceWorkGate()
+        }
     }
 
     private func tick() {
@@ -495,7 +569,7 @@ public final class InputEngine: @unchecked Sendable {
             attemptedStart = true
             createTap()
         }
-        configureProcessor()
+        configureProcessor(maintenance: true)
         if (configuration.physicalBackend == .eventTap || configuration.destinationSemantics) && tap != nil && configuration.enabled && configuration.sessionActive && status.accessibility &&
             !status.secureInput && processor.isAwaitingNeutral && hardwareIsNeutral() {
             processor.reconcileNeutralHardware()
@@ -513,7 +587,13 @@ public final class InputEngine: @unchecked Sendable {
             status.diagnostics = diagnostics.snapshot()
             publishedDiagnosticRevision = diagnostics.revision
         }
-        mailbox.lock.lock(); let previous = mailbox.status; mailbox.status = status; mailbox.lock.unlock()
+        mailbox.lock.lock()
+        let previous = mailbox.status
+        mailbox.status = status
+        if !configuration.needsEventTap, tap == nil, pointerTap == nil, releaseCount == 0 {
+            mailbox.drainedRevision = revision
+        }
+        mailbox.lock.unlock()
         if Self.requiresHostWake(previous: previous, next: status,
                                  everyChange: diagnostics.isActive(at: now) || configuration.nativeMappingAwaitingNeutral) {
             notifyActivity()
@@ -674,13 +754,20 @@ public final class InputEngine: @unchecked Sendable {
         }
         let recipient = Int32(truncatingIfNeeded: event.getIntegerValueField(.eventTargetUnixProcessID))
         if isMouse {
+            if type == .leftMouseDown, configuration.finderEnabled, configuration.context.bundleID == "com.apple.finder" {
+                actions.observeFinderNavigation()
+            }
             let active = configuration.enabled && configuration.hostAllowsTranslation && status.fault == nil &&
                 !status.emergencyPaused && !processor.manualPassThrough
-            if active, type == .leftMouseDown, recipient > 0, recipient != configuration.context.processID,
-               configuration.recipients[recipient] == nil {
+            if active, type == .leftMouseDown, recipient > 0, recipient != configuration.context.processID {
                 requestRecipient(recipient, keyboard: false)
             }
-            mouseSelection.apply(to: event, origin: origin, configuration: configuration, active: active)
+            var sourceModifiers: Modifiers?
+            if active, case .remote(let index) = origin, !configuration.inputRouting.producers[index].independentFlags {
+                sourceModifiers = remote.pointerModifiers(for: evidence, now: ProcessInfo.processInfo.systemUptime)
+            }
+            mouseSelection.apply(to: event, origin: origin, configuration: configuration, active: active,
+                                 sourceModifiers: sourceModifiers)
             return Unmanaged.passUnretained(event)
         }
         let key = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
@@ -689,8 +776,19 @@ public final class InputEngine: @unchecked Sendable {
             Self.tracesShortcutInput(type: type, key: key, flags: flags,
                 isRepeat: event.getIntegerValueField(.keyboardEventAutorepeat) != 0)
         let traceStart = trace ? DispatchTime.now().uptimeNanoseconds : 0
-        let traceAwaiting = trace && processor.isAwaitingNeutral
-        let traceSynchronized = trace && processor.modifiers.synchronized
+        func tracedState() -> String {
+            let state: (waiting: Bool, synchronized: Bool)?
+            switch origin {
+            case .remote, .universalControl: state = remote.diagnosticState(for: evidence)
+            case .physicalFallback: state = (processor.isAwaitingNeutral, processor.modifiers.synchronized)
+            default:
+                state = !evidence.ownEvent && configuration.acceptsDestinationHID && evidence.isSystemHID ?
+                    (processor.isAwaitingNeutral, processor.modifiers.synchronized) : nil
+            }
+            guard let state else { return "unavailable" }
+            return "neutralWait=\(state.waiting),synchronized=\(state.synchronized)"
+        }
+        let traceBefore = trace ? tracedState() : ""
         let traceRawFlags = trace ? event.flags.rawValue : 0
         var traceResult = "source-filter"
         defer {
@@ -699,8 +797,8 @@ public final class InputEngine: @unchecked Sendable {
                 // file I/O or claims of event-to-physical-device correlation.
                 let detail = "key=\(key) type=\(type.rawValue) flags=\(flags.rawValue) rawFlags=0x\(String(traceRawFlags, radix: 16)) " +
                     "source=\(evidence.processID)/\(evidence.stateID) origin=\(origin) target=\(recipient) " +
-                    "enabled=\(configuration.enabled) neutralWait=\(traceAwaiting)->\(processor.isAwaitingNeutral) " +
-                    "synchronized=\(traceSynchronized)->\(processor.modifiers.synchronized) result=\(traceResult)"
+                    "uptimeNs=\(traceStart) enabled=\(configuration.enabled) before=\(traceBefore) " +
+                    "after=\(tracedState()) result=\(traceResult)"
                 appendDiagnostic(rule: "input-shortcut", application: (deliveryContext ?? configuration.context).bundleID,
                     microseconds: Double(DispatchTime.now().uptimeNanoseconds - traceStart) / 1000, detail: detail)
                 if diagnosticDelivery == nil {
@@ -725,7 +823,7 @@ public final class InputEngine: @unchecked Sendable {
         // HID's default profile transports raw keys. This second stage runs only after
         // WindowServer identifies a recipient on this Mac. Never infer it from source focus.
         let destinationPhysical = !evidence.ownEvent &&
-            configuration.destinationSemantics && evidence.isSystemHID
+            configuration.acceptsDestinationHID && evidence.isSystemHID
         let physical = origin == .physicalFallback || destinationPhysical
         let incoming: Bool
         switch origin { case .remote, .universalControl: incoming = true; default: incoming = false }
@@ -769,7 +867,8 @@ public final class InputEngine: @unchecked Sendable {
             // Unknown modifier recipients still reconcile physical state. A new
             // key-down cannot borrow the foreground App's rules.
             if phase == .down && resolved == nil { return Unmanaged.passUnretained(event) }
-            if resolved?.clipboardOnly == true {
+            if resolved?.clipboardOnly == true || (recipient != configuration.context.processID && phase == .down &&
+                event.getIntegerValueField(.keyboardEventAutorepeat) == 0) {
                 requestRecipient(recipient, keyboard: true)
             }
             if let context = resolved,
@@ -784,31 +883,58 @@ public final class InputEngine: @unchecked Sendable {
         var normalized = KeyboardEvent(phase, keyCode: key, modifiers: flags,
                                        isRepeat: event.getIntegerValueField(.keyboardEventAutorepeat) != 0,
                                        modifierSide: side, modifierDown: down)
-        normalized.finderMovePending = actions.hasPendingFinderCut
+        normalized.timestamp = event.timestamp
+        normalized.allowsTranslation = policyReadable
+        let cutTicket = actions.currentCutTicket
+        normalized.finderMovePending = cutTicket != 0
         if calibrationInbox.observe(processID: evidence.processID, key: key, phase: phase, flags: flags, repeatKey: normalized.isRepeat) {
             notifyActivity()
         }
         traceResult = "processor"
-        var routed = physical ? RoutedInputDecision(destinationPhysical ? processor.processIndependentSource(normalized) : processor.process(normalized)) :
-            remote.process(normalized, evidence: evidence, now: ProcessInfo.processInfo.systemUptime)
+        // Retire a missing up before returning a fresh down for the same
+        // recipient. Never emit cleanup into another process after a switch.
+        func retire(_ key: UInt16, _ flags: Modifiers, _ pid: Int32) {
+            guard pid > 0, pid == recipient,
+                  let up = NativeSessionEmitter.prepare(type: .keyUp, keyCode: key, modifiers: flags, marker: marker) else {
+                status.suppressedReleases &+= 1; return
+            }
+            up.postToPid(pid)
+        }
+        var routed = physical ? RoutedInputDecision(destinationPhysical ?
+            processor.processIndependentSource(normalized, retire: retire) : processor.process(normalized, retire: retire)) :
+            remote.process(normalized, evidence: evidence, now: ProcessInfo.processInfo.systemUptime, retire: retire)
         if physical {
             routed.decision = appSwitch.apply(routed.decision, event: normalized, state: processor.modifiers,
                                              target: (deliveryContext ?? configuration.context).processID)
         }
         var decision = routed.decision
+        if phase == .down, configuration.finderEnabled, configuration.context.bundleID == "com.apple.finder",
+           [UInt16(48), 115, 116, 119, 121, 123, 124, 125, 126, 17, 13, 0].contains(key) {
+            actions.observeFinderNavigation()
+        }
         if case .action(let action, let ruleID) = decision {
-            if localDelivery && actions.submit(action, context: configuration.context, source: routed.validity) {
+            if localDelivery && policyReadable && actionAuthority.isCurrent &&
+                actions.submit(action, context: configuration.context, source: routed.validity,
+                               authority: actionAuthority, expectedCut: cutTicket, ruleID: ruleID) {
                 if trace { traceResult = "queued:\(ruleID)" }
                 decision = .suppress
+            } else if action == .finder(.paste) && normalized.finderMovePending {
+                actions.noteRejectedAction()
+                decision = .suppress
+            } else if action == .finder(.cut) {
+                actions.observeNativeCopy(); actions.noteRejectedAction()
+                if physical { processor.rejectAction(keyCode: key) }
+                else { remote.rejectAction(keyCode: key, evidence: evidence) }
+                decision = .passThrough
             } else if routed.validity?.isCurrent != false,
                       let fallback = physical ? processor.fallbackForRejectedClipboardAction(keyCode: key) :
                         remote.fallbackForRejectedClipboardAction(keyCode: key, evidence: evidence) {
                 actions.observeNativeCopy()
                 decision = fallback
             } else {
-                if case .textNavigation = action {
-                    // Never leak a rejected Ctrl+Up into Mission Control. The
-                    // processor already owns a suppressed, paired key release.
+                actions.noteRejectedAction()
+                if case .textNavigation = action, key == 125 || key == 126 {
+                    // Never leak a rejected Ctrl+Up into Mission Control.
                     decision = .suppress
                 } else {
                     if physical { processor.rejectAction(keyCode: key) }

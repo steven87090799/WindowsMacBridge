@@ -6,9 +6,8 @@ task_root="$bridge_root"
 source scripts/build-environment.sh
 bridge_app="$(cat build/APP_PATH.txt)"
 bridge_sdk="$bridge_root/Tools/HIDBackend/SDK"
-bridge_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$bridge_app/Contents/Info.plist")"
-bridge_release="${BRIDGE_RELEASE_VERSION:-$bridge_version-preview.1}"
-[[ "$bridge_release" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?$ ]] || exit 1
+source scripts/distribution.sh
+bridge_package_identity "$bridge_app"
 bridge_stage="$(/usr/bin/mktemp -d "$task_scratch/Artifacts/.single-app.XXXXXX")"
 bridge_archive_dir=''
 trap '/bin/rm -rf "$bridge_stage"; if [[ -n "$bridge_archive_dir" ]]; then /bin/rm -rf "$bridge_archive_dir"; fi' EXIT
@@ -41,12 +40,20 @@ fi
 for bridge_file in InstallBackend.sh AppProcess.sh DriverTransaction.sh UninstallBackend.sh local.WindowsMacBridge.HIDHelper.plist local.WindowsMacBridge.VirtualHIDService.plist; do
     /bin/cp "Resources/Installer/$bridge_file" "$bridge_payload/"
 done
-/usr/bin/clang -target arm64-apple-macos14.0 -O2 -Wall -Wextra -Werror Resources/Installer/DriverProcessRunner.c -o "$bridge_payload/DriverProcessRunner"
+bridge_sdk_version="$(xcrun --sdk macosx --show-sdk-version)"
+/usr/bin/clang -target arm64-apple-macos14.0 -isysroot "$(xcrun --sdk macosx --show-sdk-path)" \
+    -Wl,-platform_version,macos,14.0,"$bridge_sdk_version" -O2 -Wall -Wextra -Werror Resources/Installer/DriverProcessRunner.c -o "$bridge_payload/DriverProcessRunner"
 /usr/bin/xattr -dr com.apple.FinderInfo "$bridge_single_app" 2>/dev/null || true
 /usr/bin/xattr -dr com.apple.ResourceFork "$bridge_single_app" 2>/dev/null || true
-/usr/bin/codesign --force --sign "${CODE_SIGN_IDENTITY:--}" --options runtime "$bridge_payload/DriverProcessRunner"
-/usr/bin/codesign --force --sign "${CODE_SIGN_IDENTITY:--}" --options runtime --entitlements Resources/AppEntitlements.plist "$bridge_single_app"
+/usr/bin/codesign "${bridge_sign[@]}" "$bridge_payload/DriverProcessRunner"
+/usr/bin/codesign "${bridge_sign[@]}" --entitlements Resources/AppEntitlements.plist "$bridge_single_app"
 /usr/bin/codesign --verify --deep --strict "$bridge_single_app"
+python3 scripts/verify-build-sdk.py "$bridge_sdk_version" "$bridge_payload/DriverProcessRunner"
+if [[ "$bridge_distribution" == public ]]; then
+    /usr/bin/ditto -c -k --noextattr --norsrc --keepParent "$bridge_single_app" "$bridge_stage/notary.zip"
+    bridge_notarize "$bridge_stage/notary.zip" "$bridge_single_app" "$bridge_stage/notary.json"
+    bridge_check_publisher "$bridge_single_app"
+fi
 bridge_output="$task_scratch/Artifacts/SingleApp/WindowsMacBridge-$bridge_release"
 bridge_zip="$bridge_root/build/download/WindowsMacBridge-$bridge_release-app-macos-arm64.zip"
 [[ ! -e "$bridge_output" && ! -e "$bridge_zip" && ! -e "$bridge_zip.sha256" ]] || { echo 'Output exists; use a fresh release version.' >&2; exit 1; }

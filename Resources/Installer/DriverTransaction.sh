@@ -10,6 +10,31 @@ bridge_driver_identifier=org.pqrs.Karabiner-DriverKit-VirtualHIDDevice
 # Another product that ships and manages the same shared Driver.
 bridge_karabiner_elements='/Applications/Karabiner-Elements.app'
 
+# All three transactions use the same permanent root-only inode. Keep FD 9
+# open until the shell finishes its EXIT handler, including rollback.
+bridge_lock_transaction() {
+    local bridge_lock='/private/var/run/local.WindowsMacBridge.transaction'
+    [[ ! -L "$bridge_lock" && ( ! -e "$bridge_lock" || -f "$bridge_lock" ) ]] || return 73
+    exec 9>>"$bridge_lock"
+    "$1/DriverProcessRunner" --lock-transaction || {
+        echo 'Cannot obtain exclusive ownership of the Bridge installer. Retry after the current operation finishes.' >&2
+        return 75
+    }
+}
+
+# Only a confirmed missing service may be treated as absent. Permission and
+# launchd transport errors cannot authorize a file replacement or removal.
+bridge_service_state() {
+    local status
+    if /bin/launchctl print "system/$1" >/dev/null 2>&1; then
+        echo 1
+    else
+        status=$?
+        [[ "$status" == 113 ]] || { echo "Cannot determine service state for $1." >&2; return 1; }
+        echo 0
+    fi
+}
+
 bridge_driver_write_phase() {
     local bridge_phase_temp
     case "$1" in prepared|changed|restored) ;; *) return 1 ;; esac

@@ -132,6 +132,28 @@ struct RemoteSemanticRegressionTests {
     private func edge(_ r: inout RemoteSourceRouter, side: ModifierSide, key: UInt16, flags: Modifiers, down: Bool) {
         _ = r.process(.init(.flagsChanged, keyCode: key, modifiers: flags, modifierSide: side, modifierDown: down), evidence: evidence)
     }
+    @Test func verifiedGoogleCanStartWithItsOwnControlFlagsWithoutAnEarlierEdge() {
+        for key: UInt16 in [8, 7, 9, 0, 6, 115, 123, 124] {
+            var aggregate = router(), explicit = router()
+            edge(&explicit, side: .leftControl, key: 59, flags: .control, down: true)
+            for phase: KeyPhase in [.down, .up] {
+                let event = KeyboardEvent(phase, keyCode: key, modifiers: .control)
+                let expected = explicit.process(event, evidence: evidence).decision
+                let observed = aggregate.process(event, evidence: evidence).decision
+                #expect(observed == expected)
+                if phase == .down { #expect(observed != .passThrough) }
+            }
+        }
+        for flags: Modifiers in [.command, [.command, .control]] {
+            var r = router()
+            for phase: KeyPhase in [.down, .up] {
+                #expect(r.process(.init(phase, keyCode: 8, modifiers: flags), evidence: evidence).decision == .passThrough)
+            }
+        }
+        var mixed = router(independent: false)
+        #expect(mixed.process(.init(.down, keyCode: 8, modifiers: .control), evidence: evidence).decision == .passThrough)
+    }
+
     @Test func googleRawWindowsSemanticMatrixPairsEveryDownAndUp() {
         let cases: [(UInt16, Modifiers, UInt16, Modifiers)] = [
             (8,.control,8,.command), (9,.control,9,.command), (7,.control,7,.command), (0,.control,0,.command),
@@ -222,6 +244,21 @@ struct RemoteSemanticRegressionTests {
         edge(&r, side: .leftControl, key: 59, flags: [], down: false)
         edge(&r, side: .leftControl, key: 59, flags: .control, down: true)
         #expect(r.process(.init(.down, keyCode: 8, modifiers: .control), evidence: evidence, now: 74).decision != .passThrough)
+    }
+    @Test func verifiedGoogleRecoversAfterExpiryWithoutLosingProtectionAgainstLateRepeats() {
+        var r = router()
+        let copy = EventDecision.rewrite(keyCode: 8, modifiers: .command, ruleID: "windows.copy")
+        let earlier = r.process(.init(.down, keyCode: 8, modifiers: .control), evidence: evidence, now: 1)
+        #expect(earlier.decision == copy)
+        var released = [UInt16]()
+        r.expire(at: 61) { key, _, _ in released.append(key) }
+        #expect(released == [8] && earlier.validity?.isCurrent == false)
+        #expect(r.process(.init(.down, keyCode: 8, modifiers: .control, isRepeat: true),
+                          evidence: evidence, now: 62).decision == .suppress)
+        #expect(r.process(.init(.up, keyCode: 8, modifiers: .control), evidence: evidence, now: 63).decision == .suppress)
+        for phase: KeyPhase in [.down, .up] {
+            #expect(r.process(.init(phase, keyCode: 8, modifiers: .control), evidence: evidence, now: 64).decision == copy)
+        }
     }
     @Test func freshRemoteDownAfterLeaseExpiryDoesNotRequireTheMissingKeyUp() {
         var r = router()

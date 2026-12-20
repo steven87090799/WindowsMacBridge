@@ -34,6 +34,12 @@ struct ReleasePlatformRegressionTests {
                     let decision = shortcut.handle(keyCode: key, isDown: true, isRepeat: false,
                         command: flags.contains(.command), shift: flags.contains(.shift),
                         option: flags.contains(.option), control: flags.contains(.control))
+                    if behavior == .passThrough && key == 105 {
+                        #expect(decision == .passThrough)
+                        #expect(shortcut.handle(keyCode: key, isDown: false, isRepeat: false,
+                            command: false, shift: false, option: false, control: false) == .passThrough)
+                        continue
+                    }
                     #expect(decision == .capture && shortcut.captureKind == kind)
                     #expect(shortcut.handle(keyCode: key, isDown: false, isRepeat: false,
                         command: false, shift: false, option: false, control: false) == .suppress)

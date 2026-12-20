@@ -110,7 +110,26 @@ import BridgePlatform
         #expect(!store.settings.allowIMEShortcuts)
         #expect(!store.settings.screenshotAutoCopy)
         #expect(store.errorMessage != nil)
+        store.update { $0.enabled = true }
+        store.applyRecommendedPreset()
+        #expect(store.requiresRecovery && !store.settings.enabled)
         #expect(defaults.data(forKey: "bridge.settings.v1") == data)
+        store.resetUnreadableSettings()
+        #expect(!store.requiresRecovery && !store.settings.enabled)
+        #expect(defaults.data(forKey: "bridge.settings.unreadable.backup") == data)
+    }
+
+    @Test func wrongTypeOrAnExternalPreferenceWriteIsNeverOverwritten() {
+        let (name, defaults) = isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: name) }
+        let initial = SettingsStore(defaults: defaults)
+        defaults.set("unsupported", forKey: "bridge.settings.v1")
+        initial.update { $0.enabled = false }
+        #expect(initial.errorMessage != nil && initial.settings.enabled)
+        let next = SettingsStore(defaults: defaults)
+        next.update { $0.enabled = true }
+        #expect(next.requiresRecovery && !next.settings.enabled)
+        #expect(defaults.string(forKey: "bridge.settings.v1") == "unsupported")
     }
 
     @Test func existingIntentionalChoicesSurviveUpdateAndCodexRemovalPersists() throws {
@@ -163,6 +182,19 @@ import BridgePlatform
         #expect(SettingsStore(defaults: defaults).settings == store.settings)
     }
 
+    @Test func preservingF13KeepsTheOldPrintScreenPreferenceDecodable() throws {
+        var value = BridgeSettings()
+        value.printScreenBehavior = .fullScreenClipboard
+        value.printScreenBehavior = .passThrough
+        let data = try JSONEncoder().encode(value)
+        let object = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(object["printScreenBehavior"] as? String == "fullScreenClipboard")
+        #expect(object["preserveF13"] as? Bool == true)
+        var decoded = try JSONDecoder().decode(BridgeSettings.self, from: data)
+        #expect(decoded.printScreenBehavior == .passThrough)
+        decoded.printScreenBehavior = .snipping
+        #expect(decoded == BridgeSettings())
+    }
     @Test func screenshotChoicePersistsAndPresetDoesNotResetIt() {
         let (name, defaults) = isolatedDefaults()
         defer { defaults.removePersistentDomain(forName: name) }

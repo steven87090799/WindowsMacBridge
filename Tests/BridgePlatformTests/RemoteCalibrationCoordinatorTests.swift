@@ -16,6 +16,36 @@ import BridgeCore
     private func producer() -> RemoteProducer {
         .init(processID: 42, identity: "remoteA", session: 9, revision: 1, transport: .generic, confidence: .unknown)
     }
+    @Test func oneGoogleChordDoesNotForceAllLaterChordsIntoOneConvention() throws {
+        for flags: Modifiers in [.command, .control] {
+            let inbox = RemoteCalibrationInbox()
+            let coordinator = RemoteCalibrationCoordinator(inbox: inbox, uptime: { 100 }, birth: { _ in 9 })
+            let google = RemoteProducer(processID: 42, identity: "remoteA", session: 9, revision: 1,
+                transport: .googleRemoteDesktop, confidence: .known, semantics: .alreadyTranslated, independentFlags: true)
+            let source = RemoteSourceStatus(identity: "remoteA", displayName: "Host", processID: 42, session: 9,
+                transport: .googleRemoteDesktop, confidence: .known, semantics: .alreadyTranslated, observedInput: true, learned: true)
+            let previous = RemoteSourcePreference(identity: "remoteA", semantics: .alreadyTranslated,
+                                                   transport: .googleRemoteDesktop, learned: true)
+            #expect(coordinator.begin(source: source, policy: policy(), producers: [google], previous: previous))
+            inbox.observe(processID: 42, key: 8, phase: .down, flags: flags, repeatKey: false)
+            let choice = try #require(coordinator.proposedPreference(policy: policy(), producers: [google]))
+            #expect(coordinator.status.phase == .review && choice.semantics == .automatic && choice.learned)
+            #expect(coordinator.status.notice?.contains(flags == .command ? "⌘C" : "Ctrl+C") == true)
+            coordinator.didSave(choice, success: true)
+            #expect(coordinator.undoProposal(current: [choice])?.previous == previous)
+        }
+    }
+
+    @Test func manualTransportCannotHideAConflictingGoogleDetectionDuringCalibration() {
+        let source = RemoteSourceStatus(identity: "remoteA", displayName: "Host", processID: 42, session: 9,
+            transport: .jumpDesktop, confidence: .known, semantics: .automatic, observedInput: true,
+            learned: false, detectedTransport: .googleRemoteDesktop)
+        #expect(source.googleTransportConflict)
+        let coordinator = RemoteCalibrationCoordinator(inbox: RemoteCalibrationInbox(), birth: { _ in 9 })
+        #expect(!coordinator.begin(source: source, policy: policy(), producers: [producer()], previous: nil))
+        #expect(coordinator.status.notice?.contains("Google") == true)
+    }
+
     @Test func explicitCalibrationSurvivesLocalFocusChangeAndWaitsForConfirmation() throws {
         let inbox = RemoteCalibrationInbox(); let producer = producer()
         let coordinator = RemoteCalibrationCoordinator(inbox: inbox, uptime: { 100 }, birth: { _ in 9 })

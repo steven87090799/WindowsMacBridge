@@ -104,6 +104,12 @@ extern "C" bool wmb_hid_element_is_neutral(IOHIDDeviceRef device, IOHIDElementRe
     return IOHIDDeviceGetValueWithOptions(device, element, &value, kIOHIDDeviceGetValueWithoutUpdate) == kIOReturnSuccess &&
            value && IOHIDValueGetIntegerValue(value) == 0;
 }
+extern "C" uint64_t wmb_hid_neutral_timestamp(IOHIDDeviceRef device, IOHIDElementRef element) {
+    IOHIDValueRef value = nullptr;
+    if (IOHIDDeviceGetValueWithOptions(device, element, &value, kIOHIDDeviceGetValueWithoutUpdate) != kIOReturnSuccess ||
+        !value || IOHIDValueGetLength(value) > 8 || IOHIDValueGetIntegerValue(value) != 0) return 0;
+    return IOHIDValueGetTimeStamp(value);
+}
 extern "C" uint16_t wmb_client_protocol_version() {
     return type_safe::get(pqrs::karabiner::driverkit::client_protocol_version::embedded_client_protocol_version);
 }
@@ -149,12 +155,41 @@ extern "C" size_t wmb_plan_state_transition(const WMBHIDState* previous, const W
     if (!reports || !wmb_validate_state(next) || (previous && !wmb_validate_state(previous))) return 0;
     const bool rollover = previous && (previous->modifiers != next->modifiers || previous->fn != next->fn) &&
         (previous->key_count || previous->consumer_count || previous->top_case_count || previous->vendor_count || previous->desktop_count);
-    const size_t count = rollover ? 3 : 1;
+    if (!capacity) return 0;
+    if (!rollover) { reports[0] = *next; return 1; }
+
+    // Preserve every key which is still physically held. An intermediate
+    // empty report would turn Ctrl-up, V-up into a second V-down.
+    WMBHIDState common{};
+    auto intersect = [](const uint16_t* oldKeys, uint8_t oldCount, const uint16_t* newKeys,
+                        uint8_t newCount, uint16_t* keys, uint8_t& count) {
+        for (unsigned i = 0; i < oldCount; ++i) {
+            for (unsigned j = 0; j < newCount; ++j) {
+                if (oldKeys[i] == newKeys[j]) { keys[count++] = oldKeys[i]; break; }
+            }
+        }
+    };
+    intersect(previous->keys, previous->key_count, next->keys, next->key_count, common.keys, common.key_count);
+    intersect(previous->consumer_keys, previous->consumer_count, next->consumer_keys, next->consumer_count,
+              common.consumer_keys, common.consumer_count);
+    intersect(previous->top_case_keys, previous->top_case_count, next->top_case_keys, next->top_case_count,
+              common.top_case_keys, common.top_case_count);
+    intersect(previous->vendor_keys, previous->vendor_count, next->vendor_keys, next->vendor_count,
+              common.vendor_keys, common.vendor_count);
+    intersect(previous->desktop_keys, previous->desktop_count, next->desktop_keys, next->desktop_count,
+              common.desktop_keys, common.desktop_count);
+    const bool retained = common.key_count || common.consumer_count || common.top_case_count ||
+        common.vendor_count || common.desktop_count;
+    const bool removed = previous->key_count != common.key_count || previous->consumer_count != common.consumer_count ||
+        previous->top_case_count != common.top_case_count || previous->vendor_count != common.vendor_count ||
+        previous->desktop_count != common.desktop_count;
+    const size_t count = !retained ? 3 : removed ? 2 : 1;
     if (capacity < count) return 0;
-    if (rollover) {
-        reports[0] = {}; reports[0].modifiers = previous->modifiers; reports[0].fn = previous->fn;
-        reports[1] = {};
+    if (removed) {
+        common.modifiers = previous->modifiers; common.fn = previous->fn;
+        reports[0] = common;
     }
+    if (!retained) reports[1] = {};
     reports[count - 1] = *next;
     return count;
 }

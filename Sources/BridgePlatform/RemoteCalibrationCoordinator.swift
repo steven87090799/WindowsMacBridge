@@ -42,6 +42,10 @@ public struct RemoteCalibrationUndo: Sendable {
     @discardableResult public func begin(source: RemoteSourceStatus, policy: RuntimePolicySnapshot,
         producers: [RemoteProducer], previous: RemoteSourcePreference?) -> Bool {
         cancel()
+        guard !source.googleTransportConflict else {
+            status.notice = "偵測到 Google 遠端主機，與已選的遠端軟體不同。請先核對來源，或恢復自動判定後再校準。"
+            return false
+        }
         guard source.observedInput, Self.allowsCalibration(policy),
               let producer = producers.first(where: {
                   $0.identity == source.identity && $0.processID == source.processID && $0.session == source.session && $0.kind == .remote
@@ -76,8 +80,17 @@ public struct RemoteCalibrationUndo: Sendable {
         guard status.phase == .waiting, let result = inbox.take(), result.requestID == requestID,
               result.identity == target.identity, result.processID == target.processID,
               result.session == target.session else { return }
-        status.phase = .review; status.candidate = result.semantics
-        status.notice = "已辨識：\(result.semantics.title)。請確認後套用；確認前設定不變。"
+        status.phase = .review
+        if target.hasVerifiedGoogleFlags {
+            // A browser can convert only some shortcuts. A single C chord
+            // cannot establish one modifier convention for the entire host.
+            status.candidate = .automatic
+            let chord = result.semantics == .alreadyTranslated ? "⌘C" : "Ctrl+C"
+            status.notice = "這次收到 \(chord)。Google 遠端可能混用 Ctrl 和 ⌘。建議逐鍵自動判定，保留已轉換的 ⌘C，並處理原始 Ctrl 快捷鍵。確認前設定不變。"
+        } else {
+            status.candidate = result.semantics
+            status.notice = "已辨識：\(result.semantics.title)。請確認後套用；確認前設定不變。"
+        }
     }
 
     public func proposedPreference(policy: RuntimePolicySnapshot, producers: [RemoteProducer]) -> RemoteSourcePreference? {

@@ -8,7 +8,7 @@ import InputSourceSupport
 /// create a BridgeController, start input, request permissions or show windows.
 @MainActor enum FeatureVisualCheck {
     /// Visible click/focus check, using generated pixels and no input engine,
-    /// capture, permissions or clipboard writes. Invoked only by this argument.
+    /// capture, permissions or writes to the general pasteboard. Invoked only by this argument.
     static func handlePreview(_ arguments: [String]) -> Bool {
         guard arguments.first == "--screenshot-preview-fixture" else { return false }
         guard arguments.count == 2 else { exit(64) }
@@ -22,8 +22,10 @@ import InputSourceSupport
                   let thumbnail = ScreenshotPreviewPreparation.thumbnail(png: png) else { exit(1) }
             let source = output.appendingPathComponent("generated-preview.png")
             try png.write(to: source, options: .withoutOverwriting)
-            let presenter = ScreenshotThumbnailPresenter(expirationDelay: 60)
-            guard presenter.present(.init(thumbnailPNG: thumbnail, sourceURL: source, ownsSourceFile: false)) else { exit(1) }
+            let board = NSPasteboard.withUniqueName()
+            defer { board.releaseGlobally() }
+            let presenter = ScreenshotThumbnailPresenter(expirationDelay: 60, clipboard: board)
+            guard presenter.present(.init(thumbnailPNG: thumbnail, sourceURL: source, ownsSourceFile: false)) else { board.releaseGlobally(); exit(1) }
             DispatchQueue.main.asyncAfter(deadline: .now() + 180) { NSApp.stop(nil) }
             withExtendedLifetime(presenter) { NSApp.run() }
             presenter.dismiss()

@@ -28,7 +28,7 @@ if mode == 'fail': sys.exit(1)
 if mode == 'hang': time.sleep(30)
 if mode == 'ack':
     token = sys.argv[sys.argv.index('--bridge-recovery-token') + 1]
-    (directory/('ready-' + token)).write_text('ready')
+    (directory/('await-' + token)).rename(directory/('ready-' + token))
 ''')
         launcher.chmod(0o700)
         cls.helper = build / 'WindowsMacBridgeRecovery'
@@ -123,6 +123,29 @@ if mode == 'ack':
         self.assertEqual(self.finish(self.start(mode='no-ack'))[0], 75)
         self.assertIn('recovery_stopped', self.log())
         self.assertNotIn('relaunch_acknowledged', self.log())
+
+    def test_late_acknowledgment_cannot_create_a_file_after_timeout(self):
+        self.assertEqual(self.finish(self.start(mode='no-ack'))[0], 75)
+        args = json.loads((self.recovery/'launch.json').read_text())
+        token = args[args.index('--bridge-recovery-token') + 1]
+        with self.assertRaises(FileNotFoundError):
+            (self.recovery/('await-' + token)).rename(self.recovery/('ready-' + token))
+        self.assertFalse(list(self.recovery.glob('ready-*')))
+        self.assertIn('relaunch_unconfirmed', self.log())
+
+    def test_cleanup_retains_recent_foreign_and_linked_files(self):
+        old = self.recovery/('ready-' + 'a'*32)
+        recent = self.recovery/('await-' + 'b'*32)
+        other = self.recovery/'ready-other'
+        link = self.recovery/('ready-' + 'c'*32)
+        for path in [old, recent, other]:
+            path.touch(mode=0o600)
+        link.symlink_to(other)
+        for path in [old, other]:
+            os.utime(path, (1, 1))
+        self.assertEqual(self.finish(self.start(), b'Q')[0], 0)
+        self.assertFalse(old.exists())
+        self.assertTrue(recent.exists() and link.is_symlink() and other.exists())
 
     def test_stuck_launcher_is_bounded_and_reported(self):
         started = time.monotonic()

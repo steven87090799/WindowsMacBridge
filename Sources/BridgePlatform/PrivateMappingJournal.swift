@@ -3,16 +3,20 @@ import Darwin
 
 /// Atomic, private and synced before UserKeyMapping mutation. No UserDefaults readback is used as durability proof.
 enum PrivateMappingJournal {
+    static func isMissing(_ url: URL) -> Bool {
+        var info = stat()
+        return lstat(url.path, &info) != 0 && errno == ENOENT
+    }
     static func load(_ url: URL) -> Data? {
-        let descriptor = open(url.path, O_RDONLY | O_NOFOLLOW)
+        let descriptor = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
         guard descriptor >= 0 else { return nil }
         let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         defer { try? file.close() }
         var info = stat()
         guard fstat(descriptor, &info) == 0, info.st_uid == getuid(),
-              info.st_mode & S_IFMT == S_IFREG, info.st_mode & 0o077 == 0,
+              info.st_mode & S_IFMT == S_IFREG, info.st_mode & 0o077 == 0, info.st_nlink == 1,
               info.st_size >= 0, info.st_size <= 64 * 1024,
-              let data = try? file.read(upToCount: 64 * 1024 + 1), data.count <= 64 * 1024 else { return nil }
+              let data = try? file.read(upToCount: 64 * 1024 + 1), data.count == info.st_size else { return nil }
         return data
     }
     static func write(_ data: Data, to url: URL) -> Bool {

@@ -7,8 +7,8 @@ import BridgeCore
 /// callback context until it exits. Never wait for AppKit or the main queue.
 final class ScreenshotKeyListener: @unchecked Sendable {
     enum Message: Sendable {
-        case capture(ScreenshotKind, SourceWorkToken?, UInt64)
-        case escape(UInt64)
+        case capture(ScreenshotKind, SourceWorkToken?, UInt64, UInt64, UInt64)
+        case escape(ScreenshotCaptureLifecycle.Token)
         case disabled, released
     }
     private let lock = NSLock()
@@ -17,6 +17,12 @@ final class ScreenshotKeyListener: @unchecked Sendable {
     private var stopped = false
     private var runtimePolicy: RuntimePolicySnapshot?
     private var enabled = false
+    private var activeRegion: ScreenshotCaptureLifecycle.Token?
+    private var focusRevision: UInt64 = 0
+    let inbox = ScreenshotKeyInbox()
+    func trackRegion(_ token: ScreenshotCaptureLifecycle.Token?) { lock.withLock { activeRegion = token } }
+    func focusChanged(_ revision: UInt64) { lock.withLock { focusRevision = revision } }
+    func releaseNeutralKeys(_ down: Set<UInt16>) { lock.withLock { nativeHeld.releaseNeutralKeys(down) } }
     private var awaitingNeutral = false
     private var shortcut = ScreenshotShortcut()
     private var nativeHeld = NativeScreenshotPresses()
@@ -36,8 +42,10 @@ final class ScreenshotKeyListener: @unchecked Sendable {
             inputRouting = routing
             physicalPreferences = preferences
             if let neutral { awaitingNeutral = neutral }
+            let held = !nativeHeld.isEmpty
             nativeHeld.discardRevokedSources()
             self.send = send
+            if !enabled && held && nativeHeld.isEmpty { send(.released) }
         }
     }
     func start(_ port: CFMachPort) -> Bool {
@@ -87,8 +95,10 @@ final class ScreenshotKeyListener: @unchecked Sendable {
             return false
         }
         if key == 53 {
-            if enabled && type == .keyDown && inputRouting.classify(evidence, physicalBackend: runtimePolicy?.input.backend ?? .eventTap) == .physicalFallback {
-                send?(.escape(epoch))
+            if enabled, type == .keyDown, let activeRegion,
+               event.getIntegerValueField(.keyboardEventAutorepeat) == 0,
+               inputRouting.classify(evidence, physicalBackend: runtimePolicy?.input.backend ?? .eventTap) == .physicalFallback {
+                send?(.escape(activeRegion))
             }
             return false
         }
@@ -119,10 +129,57 @@ final class ScreenshotKeyListener: @unchecked Sendable {
         let localDelivery = kind.map { DestinationSemanticPolicy.acceptsScreenshotDelivery(
             target: target, foreground: foreground, kind: $0) } ?? false
         let allowed = enabled && scope && !awaitingNeutral && localDelivery && !secureInput()
+        let held = !nativeHeld.isEmpty
         let decision = nativeHeld.handle(key: key, evidence: evidence, source: captureSource, isDown: type == .keyDown,
             isRepeat: event.getIntegerValueField(.keyboardEventAutorepeat) != 0, allowsCapture: allowed)
-        if !enabled && nativeHeld.isEmpty && decision == .suppress { send?(.released) }
-        if decision == .capture, let kind { send?(.capture(kind, captureSource, epoch)) }
+        if !enabled && held && nativeHeld.isEmpty { send?(.released) }
+        if decision == .capture, let kind {
+            let now = DispatchTime.now().uptimeNanoseconds
+            let stamp = event.timestamp == 0 ? now : min(now, event.timestamp)
+            send?(.capture(kind, captureSource, epoch, focusRevision, stamp))
+        }
         return decision != .passThrough
+    }
+}
+
+/// One pending capture and one main-queue wake per listener. An old wake can
+/// never drain the replacement listener's mailbox. Esc is a hint for one job.
+final class ScreenshotKeyInbox: @unchecked Sendable {
+    struct Request: Sendable {
+        let kind: ScreenshotKind
+        let source: SourceWorkToken?
+        let epoch: UInt64
+        let focus: UInt64
+        let timestamp: UInt64
+        func current(at now: UInt64) -> Bool { now >= timestamp && now - timestamp < 600_000_000 }
+    }
+    struct Batch: Sendable {
+        var capture: Request?
+        var escape: ScreenshotCaptureLifecycle.Token?
+        var released = false, disabled = false, rejected = false
+    }
+    private let lock = NSLock()
+    private var pending = Batch()
+    private var scheduled = false
+    func offer(_ message: ScreenshotKeyListener.Message) -> Bool {
+        lock.withLock {
+            switch message {
+            case let .capture(kind, source, epoch, focus, timestamp):
+                if pending.capture != nil { pending.rejected = true }
+                else { pending.capture = .init(kind: kind, source: source, epoch: epoch, focus: focus, timestamp: timestamp) }
+            case .escape(let token): pending.escape = token
+            case .disabled: pending.disabled = true
+            case .released: pending.released = true
+            }
+            guard !scheduled else { return false }
+            scheduled = true
+            return true
+        }
+    }
+    func take() -> Batch {
+        lock.withLock {
+            defer { pending = Batch(); scheduled = false }
+            return pending
+        }
     }
 }

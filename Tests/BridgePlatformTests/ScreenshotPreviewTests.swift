@@ -58,9 +58,14 @@ private struct PreviewTextRecognizer: ScreenshotTextRecognizing {
         try await wait(manager)
         for _ in 0..<500 where previews.isEmpty { try await Task.sleep(for: .milliseconds(2)) }
         let preview = try #require(previews.first)
-        #expect(previews.count == 1 && preview.ownsSourceFile && preview.sourceURL == url)
+        defer { try? FileManager.default.removeItem(at: preview.sourceURL) }
+        #expect(previews.count == 1)
+        #expect(preview.ownsSourceFile == (kind != .fullScreenSave))
+        #expect((preview.sourceURL == url) == (kind != .fullScreenSave))
         #expect(preview.thumbnailPNG.count <= ScreenshotPreviewPreparation.maximumPNGBytes)
-        #expect(FileManager.default.fileExists(atPath: url.path))
+        #expect(FileManager.default.fileExists(atPath: preview.sourceURL.path))
+        preview.discardTemporaryOriginal()
+        #expect(FileManager.default.fileExists(atPath: preview.sourceURL.path) == (kind == .fullScreenSave))
     }
 
     @Test func declinedPreviewDoesNotLeakTheTemporaryOriginal() async throws {
@@ -116,6 +121,39 @@ private struct PreviewTextRecognizer: ScreenshotTextRecognizing {
         manager.acceptNativeScreenshot(url); try await wait(manager)
         #expect(count == 0 && FileManager.default.fileExists(atPath: url.path))
         #expect(board.data(forType: .init("public.png")) != nil)
+    }
+
+    @Test func previewAndCopyRequireTheFileThatProducedTheThumbnail() throws {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+        defer { try? FileManager.default.removeItem(at: path) }
+        let first = try png(width: 20, height: 12)
+        try first.write(to: path)
+        let preview = ScreenshotPreview(thumbnailPNG: first, sourceURL: path, ownsSourceFile: false)
+        let original = try #require(preview.identity)
+        #expect(ScreenshotPreviewWindow.displayImage(at: path, original: original)?.width == 20)
+        try png(width: 40, height: 30).write(to: path, options: .atomic)
+        #expect(!preview.isCurrent)
+        #expect(ScreenshotPreviewWindow.displayImage(at: path, original: original) == nil)
+        #expect(throws: ScreenshotFailure.diskFailure) {
+            try ScreenshotImagePreparation.prepareResult(at: path, original: original).get()
+        }
+    }
+
+    @Test func activeWindowRequiresOneUnambiguousFrontFrameOfTheExpectedProcess() {
+        let frame = CGRect(x: 10, y: 27, width: 380, height: 260)
+        func record(_ id: Int, _ rect: CGRect, pid: Int = 52, layer: Int = 0) -> [String: Any] {
+            [kCGWindowOwnerPID as String: pid, kCGWindowNumber as String: id, kCGWindowLayer as String: layer,
+             kCGWindowAlpha as String: 1, kCGWindowBounds as String: rect.dictionaryRepresentation]
+        }
+        let front = record(1, frame), behind = record(2, frame.offsetBy(dx: 80, dy: 0))
+        let overlay = record(3, frame, layer: 3)
+        func selected(_ windows: [[String: Any]]) -> Int? {
+            NativeScreenshotCaptureDriver.activeWindowID(in: windows, processID: 52, focusedFrame: frame)?.intValue
+        }
+        #expect(selected([overlay, front, behind]) == 1)
+        #expect(selected([behind, front]) == nil)
+        #expect(selected([front, record(4, frame)]) == nil)
+        #expect(selected([record(5, frame, pid: 53)]) == nil)
     }
 
     @Test func thumbnailIsBoundedBeforeItReachesTheUI() throws {

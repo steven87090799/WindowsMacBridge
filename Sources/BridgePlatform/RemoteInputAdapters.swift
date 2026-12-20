@@ -68,6 +68,17 @@ public enum RemoteAdapterCatalog {
         }
         return .init()
     }
+    /// Retry only a previously unclassified instance. The exit watcher still
+    /// belongs to that exact process and its signing context may now be ready.
+    static func verifiedUpgrade(from prior: RemoteProcessIdentity,
+                                to current: RemoteProcessIdentity) -> RemoteAdapterDescriptor? {
+        guard prior.pid == current.pid, prior.birth == current.birth, prior.path == current.path,
+              prior.pid > 0, prior.birth > 0, !prior.path.isEmpty, current.signatureValid,
+              classify(prior).confidence == .unknown else { return nil }
+        let updated = classify(current)
+        return updated.confidence == .known ? updated : nil
+    }
+
     private static let discoveryMarkers = [
         "ChromeRemoteDesktopHost.app/", "UniversalControl.app/", "remoting_me2me_host", "AnyDesk.app/",
         "TeamViewer", "RustDesk.app/", "Jump Desktop", "Microsoft Remote Desktop", "Windows App.app/",
@@ -185,12 +196,17 @@ public struct RemoteSourceStatus: Equatable, Identifiable, Sendable {
     public let identity: String, displayName: String
     public let processID: Int32, session: UInt64
     public let transport: RemoteTransport, confidence: InputConfidence, semantics: RemoteSemantics
+    public let detectedTransport: RemoteTransport
+    public var googleTransportConflict: Bool {
+        confidence == .known && detectedTransport == .googleRemoteDesktop && transport != detectedTransport
+    }
     public let observedInput: Bool, learned: Bool
     public init(identity: String, displayName: String, processID: Int32, session: UInt64,
                 transport: RemoteTransport, confidence: InputConfidence, semantics: RemoteSemantics,
-                observedInput: Bool, learned: Bool) {
+                observedInput: Bool, learned: Bool, detectedTransport: RemoteTransport? = nil) {
         self.identity = identity; self.displayName = displayName; self.processID = processID; self.session = session
         self.transport = transport; self.confidence = confidence; self.semantics = semantics
+        self.detectedTransport = detectedTransport ?? transport
         self.observedInput = observedInput; self.learned = learned
     }
     public var support: InputSupportLevel {
@@ -251,6 +267,28 @@ public struct RemoteSourceStatus: Equatable, Identifiable, Sendable {
         maintain(observations: [.init(processID: pid, isKeyboard: false)])
     }
     public func discover() { guard active else { return }; discoveryRequested = true; maintain([]) }
+    /// The host process can survive a viewer reconnect. Only a user signal
+    /// proves an otherwise invisible hand-off; never infer one from typed data.
+    @discardableResult public func endPendingWork(for source: RemoteSourceStatus) -> Bool {
+        guard active, let index = entries.firstIndex(where: { $0.producer.processID == source.processID }),
+              let replacement = Self.replacingWork(of: entries[index].producer, for: source,
+                                                   revision: revision &+ 1) else { return false }
+        revision &+= 1
+        entries[index].producer = replacement
+        entries[index].observed = false
+        publish()
+        return true
+    }
+    static func replacingWork(of current: RemoteProducer, for source: RemoteSourceStatus,
+                              revision: UInt64) -> RemoteProducer? {
+        guard current.kind == .remote, current.identity == source.identity,
+              current.processID == source.processID, current.session == source.session,
+              current.work.isCurrent else { return nil }
+        current.work.invalidate()
+        return RemoteProducer(processID: current.processID, identity: current.identity, session: current.session,
+            revision: revision, transport: current.transport, confidence: current.confidence,
+            semantics: current.semantics, independentFlags: current.independentFlags, kind: current.kind)
+    }
     public func maintain(_ observedPIDs: [Int32]) {
         maintain(observations: observedPIDs.map { .init(processID: $0, isKeyboard: true) })
     }
@@ -273,12 +311,15 @@ public struct RemoteSourceStatus: Equatable, Identifiable, Sendable {
         if changed { publish() }
         guard !resolving, !pending.isEmpty || discoveryRequested else { return }
         let requested = pending; pending.removeAll(); let discover = discoveryRequested; discoveryRequested = false
-        let known = Set(entries.map { $0.identity.pid })
+        // A transient signing lookup failure must not pin an unknown host
+        // for the lifetime of its PID. Recheck only on explicit discovery.
+        let retry = discover ? entries.filter { $0.adapter.confidence == .unknown }.map { $0.identity.pid } : []
+        let known = Set(entries.map { $0.identity.pid }).subtracting(retry)
         let jobEpoch = epoch; resolving = true
         Task { [weak self] in
             let result = await Task.detached(priority: .utility) {
                 var ids = [Int32]()
-                for pid in requested.map(\.processID) + (discover ? RemoteProcessResolver.discover() : []) where !known.contains(pid) && !ids.contains(pid) {
+                for pid in requested.map(\.processID) + retry + (discover ? RemoteProcessResolver.discover() : []) where !known.contains(pid) && !ids.contains(pid) {
                     ids.append(pid); if ids.count == 32 { break }
                 }
                 return ids.compactMap { RemoteProcessResolver.identity($0) }
@@ -296,6 +337,13 @@ public struct RemoteSourceStatus: Equatable, Identifiable, Sendable {
         if let i = entries.firstIndex(where: { $0.identity.pid == identity.pid }) {
             if entries[i].identity.birth == identity.birth {
                 if observedKeyboard { entries[i].observed = true }
+                if let updated = RemoteAdapterCatalog.verifiedUpgrade(from: entries[i].identity, to: identity) {
+                    let observed = entries[i].observed
+                    entries[i].producer.work.invalidate()
+                    revision &+= 1
+                    entries[i] = Entry(identity: identity, adapter: updated,
+                        producer: producer(identity, adapter: updated), observed: observed)
+                }
                 return
             }
             retireEntry(at: i)
@@ -356,7 +404,8 @@ public struct RemoteSourceStatus: Equatable, Identifiable, Sendable {
             .init(identity: e.identity.stableID, displayName: e.identity.signingID.isEmpty ? URL(fileURLWithPath: e.identity.path).lastPathComponent : e.identity.signingID,
                   processID: e.identity.pid, session: e.identity.birth, transport: e.producer.transport,
                   confidence: e.adapter.confidence, semantics: e.producer.semantics, observedInput: e.observed,
-                  learned: preferences.first { $0.identity == e.identity.stableID }?.learned ?? false)
+                  learned: preferences.first { $0.identity == e.identity.stableID }?.learned ?? false,
+                  detectedTransport: e.adapter.transport)
         }
         onChange?()
     }

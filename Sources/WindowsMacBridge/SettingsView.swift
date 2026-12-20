@@ -176,7 +176,13 @@ struct SettingsView: View {
                         .accessibilityHidden(true)
                     Text(controller.isOperating ? "運作中" : controller.summary).font(.headline)
                 }
-                if controller.status.fault != nil { Button("重新啟動引擎") { controller.resume() } }
+                if controller.status.fault != nil || controller.needsReleaseConfirmation {
+                    Button("恢復／重啟引擎") { controller.restartByUser() }
+                }
+                if let notice = controller.configurationError { Text(notice).foregroundStyle(.orange) }
+                if controller.requiresSettingsRecovery {
+                    Button("備份並重設無法讀取的設定…") { controller.confirmSettingsReset() }
+                }
                 Toggle("Windows 模式總開關", isOn: Binding(get: { controller.settings.enabled }, set: { controller.setEnabled($0) }))
                 explanation("統一控制 Windows 快捷鍵、Ctrl＋左鍵多選、Fn／Ctrl 交換、Finder 加強與截圖自動複製。登入啟動與唯音輸入法守護各自獨立。")
                 if !controller.settings.enabled {
@@ -200,6 +206,10 @@ struct SettingsView: View {
                     }
                     LabeledContent("Windows Win 鍵", value: "Option ⌥")
                     explanation("Option 對應 Windows 的 Win 鍵，Command 對應 Alt。Win+E／R／I／Tab 使用 Option；舊版 Command 設定會自動更新。")
+                    Toggle("Win+R 開啟 Spotlight", isOn: Binding(get: { controller.settings.winRunEnabled }, set: controller.setWinRunEnabled))
+                    Toggle("Win+I 開啟系統設定", isOn: Binding(get: { controller.settings.winSettingsEnabled }, set: controller.setWinSettingsEnabled))
+                    Toggle("Win+Tab 顯示所有視窗", isOn: Binding(get: { controller.settings.winTaskViewEnabled }, set: controller.setWinTaskViewEnabled))
+                    explanation("這三個選項預設關閉。開啟時會取代相應的 Option 組合，遠端 Windows 和虛擬機模式仍保留原鍵。")
                 }
                 .disabled(!controller.settings.enabled)
                 Toggle("開機自動啟動", isOn: Binding(get: { controller.permissions.loginItem }, set: { controller.setLoginEnabled($0) }))
@@ -220,20 +230,30 @@ struct SettingsView: View {
                     onCapture: controller.captureScreenshotText, onCancel: controller.cancelScreenshot)
             }
             Section {
+                if let notice = controller.removalNotice {
+                    Text(notice).font(.caption).foregroundStyle(.secondary)
+                }
                 DisclosureGroup("進階選項") {
                     Toggle("解鎖進階後端模式（實驗性）", isOn: Binding(get: { controller.settings.isAdvancedModeEnabled }, set: { controller.setAdvancedModeEnabled($0) }))
+                        .disabled(controller.removalInProgress)
                     explanation("選配 HID／VirtualHID，可指定實體鍵盤；通用控制及 iPad 仍需實機驗收。一般模式不安裝、不連線這些元件。")
                     if controller.settings.isAdvancedModeEnabled {
+                        savedKeyboards
                         Picker("輸入後端", selection: Binding(get: { controller.settings.inputBackend }, set: { controller.setInputBackend($0) })) {
                             ForEach(InputBackend.allCases, id: \.self) { Text($0.title).tag($0) }
                         }
+                        .disabled(controller.removalInProgress)
                         HStack {
                             if controller.settings.usesHID {
                                 Button("安裝進階背景元件") { controller.installAdvancedBackend() }
+                                    .disabled(controller.removalRecoveryPending)
                             }
                             Button("移除本 App 的背景元件") { controller.uninstallAdvancedBackend() }
                         }
-                        explanation("安裝需要管理員驗證；移除只處理 WindowsMacBridge，保留共用 Driver 與 Karabiner。")
+                        .disabled(controller.removalInProgress || !controller.distributionSupportsSetup)
+                        explanation(controller.distributionSupportsSetup
+                            ? "安裝需要管理員驗證。移除只處理 WindowsMacBridge，保留共用 Driver 與 Karabiner。"
+                            : "此版本無法安裝、復原或移除進階背景元件。請使用指定發行者簽署並經 Apple 公證的完整正式版。")
                         if controller.settings.usesHID {
                             if let notice = controller.driverApprovalNotice { Text(notice).font(.caption).foregroundStyle(.secondary) }
                             Text(controller.hidStatus.state)
@@ -261,12 +281,28 @@ struct SettingsView: View {
                         Picker("PrintScreen", selection: Binding(get: { controller.settings.printScreenBehavior }, set: { controller.setPrintScreenBehavior($0) })) {
                             ForEach(PrintScreenBehavior.allCases, id: \.self) { Text($0.title).tag($0) }
                         }
+                        Text("部分鍵盤會把 F13 與 PrintScreen 送成相同鍵碼。選擇保留原鍵會一併放行這兩個鍵及其組合，仍可用 Win+Shift+S 截圖。")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                     Button("詳細診斷") { controller.settingsPage = .diagnostics }
                 }
             }
         }.formStyle(.grouped).scrollContentBackground(.hidden)
         .onAppear { controller.refreshMacBookKeyboard() }
+    }
+
+    @ViewBuilder private var savedKeyboards: some View {
+        if let notice = controller.devicePreferenceNotice { Text(notice).foregroundStyle(.orange) }
+        if controller.settings.deviceInputs.contains(where: { $0.experience == .nativeMac }) {
+            explanation("進階模式選用 CGEventTap 時，無法分辨個別鍵盤。即使裝置已離線，保留任何 Native Mac 偏好都會停用本機實體快捷鍵轉換。可使用裝置 HID，或逐一移除不需要的偏好。")
+            ForEach(controller.settings.deviceInputs.filter { $0.experience == .nativeMac }, id: \.identity) { item in
+                HStack {
+                    Text("Native Mac · \(item.identity.prefix(10))")
+                    Spacer()
+                    Button("恢復 Windows") { controller.setDeviceExperience(.windows, identity: item.identity) }
+                }
+            }
+        }
     }
 
     private var inputSources: some View {
@@ -375,7 +411,8 @@ struct SettingsView: View {
                 }
             }
             Button("選擇其他 App…") { controller.chooseApplication() }
-            explanation("選取 .app 後先加入 Disabled／原樣通過，再用下方選單指定模式。「移除」會刪除自訂規則並恢復內建判定，包含 Codex 的 IDE Windows 操作模式。")
+            explanation("選取 App 後先檢視目前模式，按「儲存規則」才套用。停用延伸規則仍轉換基本複製貼上。遠端與虛擬機模式保留原始 Ctrl。移除自訂規則會恢復內建判定。")
+            if let notice = controller.configurationError { Text(notice).foregroundStyle(.orange) }
             List(controller.settings.overrides.keys.sorted(), id: \.self) { id in
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
@@ -403,7 +440,7 @@ struct SettingsView: View {
                     }
                 }.frame(maxHeight: 190)
             }
-            explanation("瀏覽器中的遠端分頁無法可靠自動辨識；可使用專用瀏覽器並指定 Remote。遠端 Client 的 Alt+Tab／Ctrl+Alt+Delete／剪貼簿轉送能力需在 Client 自己設定。")
+            explanation("一般 Chrome 分頁共用 App 規則。用網頁版遠端桌面時，先切到 Chrome，再從選單列開啟「Chrome 網頁遠端直通」。所有分頁最多直通 \(ChromeRemotePassThrough.minutes) 分鐘，切換 App 即結束。固定使用專用瀏覽器也可指定 Remote。按鍵轉送和剪貼簿同步由遠端軟體控制。")
         }.padding()
     }
 
@@ -480,7 +517,7 @@ struct SettingsView: View {
                         if let detail = record.detail { Text(detail).font(.caption.monospaced()).textSelection(.enabled) }
                     }
                 }
-                explanation("所有鍵盤處理留在本機。不讀取或保存輸入文字、密碼、剪貼簿內容，也不上傳事件；Finder 只讀取剪貼簿版本與類型。")
+                explanation("鍵盤診斷留在本機，不記錄文字、密碼或剪貼簿內容。Finder 會在記憶體暫讀視窗及選取項目的 URL，用摘要核對目標。剪下時另比對剪貼簿的檔案 URL、類型與版本，路徑不寫入紀錄。截圖與文字辨識依各自的設定使用剪貼簿。")
             }
         }.formStyle(.grouped).scrollContentBackground(.hidden)
         .onAppear { controller.refreshEngineStatus() }
