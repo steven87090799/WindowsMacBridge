@@ -24,6 +24,12 @@ TextEdit、Safari 各測 Ctrl+A/C/X/V/Z/Y/F/S/P、Ctrl+Tab、Ctrl+Shift+Tab、Ct
 
 一般模式無法可靠按鍵盤 ID 分流；若另接第二把測試，兩把同按相同按鍵時記錄 aggregate flags 的限制。使用者實際環境是 Mac mini 外接＋MacBook 內建，雙機按下一節。
 
+### MacBook 鎖定、喚醒與放鍵復原
+
+在隔離的 MacBook 與拋棄式 TextEdit 文件驗證。先記錄一般模式是否已寫入原生映射，實測內建 Fn+C、Fn+V、原左 Ctrl 與外接 Ctrl。分別在 Touch ID 鎖定再解鎖、睡眠喚醒及暫停再恢復後各重試 5 輪，單獨記第一次與後續結果。用編輯選單貼上驗證本次複製，再用選單複製新標記，單獨驗 Fn+V。不要記錄實際內容或解鎖資訊。
+
+保留 Caps Lock 開啟的對照。每次只按住一個修飾鍵超過 3 秒，切換模式時確認不會提前改寫映射，放開後應能恢復。另長按導覽鍵再放開，確認沒有額外輸入、殘留修飾或重複動作。若出現「重新檢查鍵盤」，先記是否自動恢復，再按一次並記錄結果。殘留鍵碼 127、故意遺失事件和亂序事件僅以測試替身模擬。實機無法重現殘留時，單列為未重現。
+
 ## 2. UC／Remote／HID 分流
 
 按 [TwoMacAcceptance.md](TwoMacAcceptance.md) 測兩方向，特別是來源 Terminal→目的 TextEdit 的 Ctrl+C、兩端都裝 App、持鍵跨屏。Windows→Google Chrome Remote Desktop Host→Mac mini：在 Mac TextEdit 試 Ctrl+C/V/X/Z/A/S，已是 Command 不再翻譯。Mac→Windows viewer／VM：同樣組合應保持 Windows Ctrl，Alt+Tab 按客戶端轉發設置處理。隱藏 PID、未知復合 HID、混合 Native Mac 裝置與 Remote 手動 profile 各自記錄，未經操作保持「未驗收」。

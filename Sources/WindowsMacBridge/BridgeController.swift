@@ -185,11 +185,12 @@ import IOKit.hid
             return hidStatus.permissions && hidStatus.driverReady && hidStatus.capturedDevices > 0 &&
                 (!hidUsesReceivingTap || receivingTapReady)
         }
-        return status.tapActive && status.fault == nil && status.backendIssue == nil && !status.awaitingNeutral
+        return status.tapActive && status.fault == nil && status.backendIssue == nil && !status.awaitingNeutral &&
+            !macBookKeyboardStatus.awaitingNeutral
     }
     var paused: Bool { pausedUntilRestart || (pauseUntil.map { $0 > Date() } ?? false) }
     var summary: String {
-        if terminating { return "正在還原鍵盤並結束；請放開所有按鍵" }
+        if terminating { return "正在還原鍵盤並結束，請放開修飾鍵" }
         // Reopening the App does not resume recovery; only the explicit install action does.
         if settings.isAdvancedModeEnabled && installationRecoveryPending { return "背景元件更新中斷。請在進階設定執行「安裝進階背景元件」並依復原提示操作。" }
         if let configurationError { return configurationError }
@@ -214,10 +215,12 @@ import IOKit.hid
         if let fault = status.fault { return fault }
         if !sessionActive { return "Session 暫停" }
         if status.secureInput { return "Secure Input — 原樣通過" }
+        if status.modifierWaitTimedOut { return "仍偵測到修飾鍵按下，請放開後重新檢查鍵盤" }
+        if macBookKeyboardStatus.awaitingNeutral { return "等待修飾鍵放開，Fn／Ctrl 映射尚未完成" }
         if !context.mode.allowsTranslation { return context.mode.title }
         if !layoutSupported { return "基本複製貼上：ON（此輸入來源未啟用延伸規則）" }
         if !status.tapActive { return "Event Tap 尚未啟用" }
-        if status.awaitingNeutral { return "請放開所有按鍵" }
+        if status.awaitingNeutral { return "請放開 Fn、Ctrl、Shift、Option 和 Command" }
         return "Windows Mode：ON"
     }
 
@@ -410,8 +413,6 @@ import IOKit.hid
             if updateRecipient(pid, with: liveRecipient(pid)) { recipientsChanged = true }
         }
         if !inputActivity || !observations.isEmpty { screenshot.applyInputRouting(remoteRegistry.snapshot) }
-        // Reuse the existing lifecycle tick only while a mapping mutation is waiting.
-        if macBookKeyboardStatus.awaitingNeutral { refreshMacBookKeyboard() }
         let previousStatus = status
         let previousAccessibility = status.accessibility
         let previousPosting = status.postAccess
@@ -445,10 +446,15 @@ import IOKit.hid
             pausedUntilRestart = true; pauseUntil = nil; publish()
         }
         lastEmergency = status.emergencyPaused
-        if !inputActivity || calibration.status.phase == .waiting || recipientsChanged || previousStatus.manualPassThrough != next.manualPassThrough ||
+        if !inputActivity || macBookKeyboardStatus.awaitingNeutral || calibration.status.phase == .waiting || recipientsChanged || previousStatus.manualPassThrough != next.manualPassThrough ||
             previousStatus.secureInput != next.secureInput || previousStatus.emergencyPaused != next.emergencyPaused ||
             previousAccessibility != next.accessibility || previousPosting != next.postAccess || previousListening != next.listenAccess {
             publish()
+        }
+        // Re-evaluate session, authorization and ownership before retrying a
+        // delayed write. The native backend checks again at the actual setter.
+        if sessionActive && !terminating && macBookKeyboardStatus.awaitingNeutral {
+            macBookKeyboard.retryAfterModifierRelease()
         }
         if changed { onStatusChange?() }
     }
@@ -606,6 +612,12 @@ import IOKit.hid
     func refreshMacBookKeyboard() {
         macBookKeyboard.refresh()
         macBookKeyboardStatus = macBookKeyboard.status
+    }
+    func recheckKeyboard() {
+        guard running, sessionActive, !terminating else { return }
+        publish()
+        refreshMacBookKeyboard()
+        engine.maintain()
     }
     func setScreenshotAutoCopy(_ value: Bool) {
         store.update { $0.screenshotAutoCopy = value }

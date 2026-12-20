@@ -14,11 +14,12 @@ public struct MacBookKeyboardService: Sendable, Equatable {
 
 /// A precondition conflict has not called the property setter. Never undo
 /// a competing writer's mapping in that case, even if it matches our swap.
-public enum MacBookMappingWrite: Sendable { case conflict, submitted, rejected }
+public enum MacBookMappingWrite: Sendable { case conflict, modifiersHeld, submitted, rejected }
 
 @MainActor public protocol MacBookKeyboardMappingBackend: AnyObject {
     var portable: Bool { get }
     var bootID: String { get }
+    /// All momentary modifiers are up. Unrelated key state is not a write barrier.
     var keysNeutral: Bool { get }
     func services() -> [MacBookKeyboardService]?
     func write(_ mapping: [NativeKeyMapping], replacing service: MacBookKeyboardService) -> MacBookMappingWrite
@@ -116,6 +117,13 @@ public struct MacBookKeyboardMappingStatus: Equatable, Sendable {
         }
     }
 
+    /// Recheck without enumerating HID services on unrelated input. A successful
+    /// probe is only a hint. The final native write checks the modifiers again.
+    public func retryAfterModifierRelease() {
+        guard status.awaitingNeutral, backend.keysNeutral else { return }
+        refresh()
+    }
+
     public func refresh() {
         // Manual/lifecycle rechecks retry a failed registration. No timer is
         // needed, and desktop Macs never register an unused keyboard observer.
@@ -180,7 +188,7 @@ public struct MacBookKeyboardMappingStatus: Equatable, Sendable {
             }
             guard backend.keysNeutral else {
                 next.awaitingNeutral = true
-                next.issue = "請放開所有按鍵後套用 Fn／Ctrl 交換。"; continue
+                next.issue = "請放開 Fn、Ctrl、Shift、Option 和 Command 後套用交換。"; continue
             }
             let desired = MacBookFnControlMapping.applying(to: current)
             guard MacBookFnControlMapping.valid(current), MacBookFnControlMapping.valid(desired) else {
@@ -193,16 +201,17 @@ public struct MacBookKeyboardMappingStatus: Equatable, Sendable {
                 journal.originals[key] = previous
                 next.issue = "無法保存還原紀錄；未修改鍵盤。"; continue
             }
-            guard unchanged(service) && backend.keysNeutral else {
+            guard unchanged(service) else {
                 journal.originals[key] = previous
-                next.awaitingNeutral = !backend.keysNeutral
                 next.issue = "寫入前鍵盤或映射已變更，已保留目前設定。"; continue
             }
-            let result = backend.write(desired, replacing: service)
-            if result == .conflict {
+            let result = backend.keysNeutral ? backend.write(desired, replacing: service) : .modifiersHeld
+            if result == .conflict || result == .modifiersHeld {
                 journal.originals[key] = previous
-                next.awaitingNeutral = !backend.keysNeutral
-                next.issue = "寫入前偵測到其他鍵盤設定變更，已取消交換。"
+                if result == .modifiersHeld {
+                    next.awaitingNeutral = true
+                    next.issue = "寫入前偵測到修飾鍵按下，放開後將重新檢查。"
+                } else { next.issue = "寫入前偵測到其他鍵盤設定變更，已取消交換。" }
                 continue
             }
             if result == .submitted, verified(id: id, mapping: desired) {
@@ -289,13 +298,20 @@ public struct MacBookKeyboardMappingStatus: Equatable, Sendable {
         let restored = MacBookFnControlMapping.restoring(current, original: original)
         guard restored == current || backend.keysNeutral else {
             next.awaitingNeutral = true
-            next.issue = "請放開所有按鍵後還原 Fn／Ctrl 交換。"; return
+            next.issue = "請放開 Fn、Ctrl、Shift、Option 和 Command 後還原交換。"; return
         }
         guard unchanged(service) else { next.issue = "還原前映射已改變，等待重新確認。"; return }
-        if restored == current || (MacBookFnControlMapping.valid(restored) && backend.keysNeutral &&
-            backend.write(restored, replacing: service) == .submitted && verified(id: serviceID, mapping: restored)) {
+        if restored == current { journal.originals.removeValue(forKey: key); return }
+        guard MacBookFnControlMapping.valid(restored) else {
+            next.issue = "還原映射格式無法確認，已保留還原紀錄。"; return
+        }
+        let result = backend.keysNeutral ? backend.write(restored, replacing: service) : .modifiersHeld
+        if result == .submitted && verified(id: serviceID, mapping: restored) {
             journal.originals.removeValue(forKey: key)
-        } else { next.issue = "鍵盤交換尚未還原；請按重新檢查，或重新開機清除暫存映射。" }
+        } else {
+            if result == .modifiersHeld { next.awaitingNeutral = true }
+            next.issue = "鍵盤交換尚未還原，請放開修飾鍵後重新檢查鍵盤。"
+        }
     }
     private func saveJournal() -> Bool {
         // Compare values, not JSON byte order. Only cache a successful durable

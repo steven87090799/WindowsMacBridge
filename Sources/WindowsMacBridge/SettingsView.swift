@@ -179,6 +179,13 @@ struct SettingsView: View {
                 if controller.status.fault != nil || controller.needsReleaseConfirmation {
                     Button("恢復／重啟引擎") { controller.restartByUser() }
                 }
+                if controller.status.modifierWaitTimedOut || controller.macBookKeyboardStatus.awaitingNeutral ||
+                    controller.macBookKeyboardStatus.restorePending {
+                    if controller.status.modifierWaitTimedOut {
+                        explanation("系統仍回報修飾鍵按下。請放開 Fn、Ctrl、Shift、Option 和 Command，再重新檢查。程式不會強制放開實體按鍵。")
+                    }
+                    Button("重新檢查鍵盤") { controller.recheckKeyboard() }
+                }
                 if let notice = controller.configurationError { Text(notice).foregroundStyle(.orange) }
                 if controller.requiresSettingsRecovery {
                     Button("備份並重設無法讀取的設定…") { controller.confirmSettingsReset() }
@@ -192,7 +199,7 @@ struct SettingsView: View {
                     explanation("本機 App、Terminal 與 IDE 共用 Windows 相容操作：複製、貼上、復原、儲存、分頁、文字導覽與 Alt+Tab。遠端 Windows 與虛擬機保留 Ctrl 給 Windows 處理。")
                     Toggle("MacBook 鍵盤模式（交換內建 Fn／地球鍵與左 Ctrl）", isOn: Binding(
                         get: { controller.settings.macBookFnControlSwap }, set: { controller.setMacBookFnControlSwap($0) }))
-                    explanation("開啟後使用一般模式與 Finder 檔案操作加強。請先放開按鍵，交換只套用到本機內建鍵盤。")
+                    explanation("開啟後使用一般模式與 Finder 檔案操作加強。放開修飾鍵後，交換只套用到本機內建鍵盤。")
                     if controller.settings.macBookFnControlSwap {
                         Text(controller.macBookKeyboardStatus.summary).font(.caption).foregroundStyle(.secondary)
                     }

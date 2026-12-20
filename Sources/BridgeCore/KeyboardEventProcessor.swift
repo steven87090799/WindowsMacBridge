@@ -12,9 +12,15 @@ public struct KeyboardEventProcessor: Sendable {
         var releaseDrained = false
         var downFlags: Modifiers = []
         var timestamp: UInt64 = 0
+        var physicalCheckAt: Double?
+        var observedUp = false
     }
     private var presses = [Press?](repeating: nil, count: 128)
-    private var expiredRemotePresses: (low: UInt64, high: UInt64) = (0, 0)
+    private var expiredPresses: (low: UInt64, high: UInt64) = (0, 0)
+    public private(set) var nextPhysicalCheck: Double?
+    public static let physicalReleaseDelay = 3.0
+    public static let releaseConfirmationDelay = 0.1
+    public static let powerKey: UInt16 = 127
     private var context = ApplicationContext()
     private var enabled = false
     private var layoutSupported = false
@@ -136,9 +142,17 @@ public struct KeyboardEventProcessor: Sendable {
         awaitingNeutral = true
         observedNeutralEdge = false
         modifiers.invalidate()
+        nextPhysicalCheck = nil
         for i in presses.indices where presses[i]?.rule != nil {
             presses[i]?.suppress = true
+            presses[i]?.physicalCheckAt = nil
         }
+    }
+
+    private mutating func rememberExpired(_ index: Int) {
+        let bit = UInt64(1) << (index % 64)
+        if index < 64 { expiredPresses.low |= bit }
+        else { expiredPresses.high |= bit }
     }
 
     /// The old remote press can still send a late repeat or up, but no longer
@@ -146,9 +160,7 @@ public struct KeyboardEventProcessor: Sendable {
     mutating func expireRemoteSource(acceptsIndependentFlags: Bool) {
         for index in presses.indices {
             guard let press = presses[index], press.rule != nil || press.suppress else { continue }
-            let bit = UInt64(1) << (index % 64)
-            if index < 64 { expiredRemotePresses.low |= bit }
-            else { expiredRemotePresses.high |= bit }
+            rememberExpired(index)
         }
         reconcileNeutralHardware()
         // An authenticated, self-contained stream can start its next fresh
@@ -156,11 +168,74 @@ public struct KeyboardEventProcessor: Sendable {
         if !acceptsIndependentFlags { invalidate() }
     }
 
-    /// Called outside the callback after a HID state probe finds every supported key released.
+    /// A new or expired source can discard its entire ledger. A local modifier
+    /// probe alone must never discard a held key's repeat/up pairing.
     public mutating func reconcileNeutralHardware() {
         if pressCount > 0 { for i in presses.indices { presses[i] = nil } }
         pressCount = 0
+        nextPhysicalCheck = nil
+        reconcileNeutralModifiers()
+    }
+
+    public mutating func reconcileNeutralModifiers() {
+        // A lost up for an unmodified key must not keep the ledger busy
+        // forever. Its repeat/up would pass through even without the record.
+        // Preserve every live translated pair and swallow already-drained ups.
+        if pressCount > 0 {
+            for i in presses.indices {
+                guard let press = presses[i] else { continue }
+                if press.releaseDrained || (press.suppress && press.physicalCheckAt == nil &&
+                    (press.rule == nil || press.rule?.action != nil)) {
+                    rememberExpired(i)
+                } else if press.rule != nil || press.suppress { continue }
+                presses[i] = nil
+                pressCount -= 1
+            }
+            if pressCount == 0 { nextPhysicalCheck = nil }
+        }
+        suppressRepeats(after: [])
         modifiers.reset(); awaitingNeutral = false; observedNeutralEdge = false
+    }
+
+    /// Only the local tap calls this after accepting a shortcut. No clock reads,
+    /// polling or timers for ordinary typing, remote sources or device HID.
+    public mutating func trackPhysicalShortcut(key: UInt16, now: Double) {
+        let i = Int(key)
+        guard i < presses.count, let press = presses[i], press.rule != nil,
+              !press.releaseDrained, now.isFinite else { return }
+        let deadline = now + Self.physicalReleaseDelay
+        presses[i]?.physicalCheckAt = deadline
+        presses[i]?.observedUp = false
+        nextPhysicalCheck = min(nextPhysicalCheck ?? deadline, deadline)
+    }
+
+    /// The input run loop queries only keys we actually translated or consumed.
+    /// Two separate up samples are required. A real hold or repeat postpones
+    /// recovery. A policy drain or normal up must never produce another release.
+    public mutating func checkPhysicalShortcuts(at now: Double, isDown: (UInt16) -> Bool,
+        release: (UInt16, Modifiers, Int32) -> Void) {
+        guard let first = nextPhysicalCheck, now >= first else { return }
+        nextPhysicalCheck = nil
+        for i in presses.indices {
+            guard let press = presses[i], let rule = press.rule, !press.releaseDrained,
+                  var deadline = press.physicalCheckAt else { continue }
+            if now >= deadline {
+                let down = isDown(UInt16(i))
+                if !down && press.observedUp {
+                    if rule.action == nil {
+                        release(rule.output.keyCode, press.outputModifiers, press.contextPID)
+                    }
+                    rememberExpired(i)
+                    presses[i] = nil
+                    pressCount -= 1
+                    continue
+                }
+                presses[i]?.observedUp = !down
+                deadline = now + (down ? Self.physicalReleaseDelay : Self.releaseConfirmationDelay)
+                presses[i]?.physicalCheckAt = deadline
+            }
+            nextPhysicalCheck = min(nextPhysicalCheck ?? deadline, deadline)
+        }
     }
 
     public mutating func reconcileIndependentSourceFlags(_ value: Modifiers) {
@@ -183,7 +258,7 @@ public struct KeyboardEventProcessor: Sendable {
     /// A transport whose flags describe its own state, including its modifier edges.
     public mutating func processIndependentSource(_ event: KeyboardEvent,
         retire: (UInt16, Modifiers, Int32) -> Void = { _,_,_ in }) -> EventDecision {
-        guard !event.isOwnEvent else { return .passThrough }
+        guard !event.isOwnEvent, event.keyCode != Self.powerKey else { return .passThrough }
         // Observe a real side before filling missing groups from aggregate flags;
         // otherwise a first Right Option down fabricates an extra Left Option.
         if event.phase != .flagsChanged { reconcileIndependentSourceFlags(event.modifiers) }
@@ -194,7 +269,7 @@ public struct KeyboardEventProcessor: Sendable {
 
     public mutating func process(_ event: KeyboardEvent,
         retire: (UInt16, Modifiers, Int32) -> Void = { _,_,_ in }) -> EventDecision {
-        if event.isOwnEvent { return .passThrough }
+        if event.isOwnEvent || event.keyCode == Self.powerKey { return .passThrough }
         processedCount &+= 1
         if event.phase == .flagsChanged {
             if let side = event.modifierSide, let down = event.modifierDown {
@@ -213,10 +288,10 @@ public struct KeyboardEventProcessor: Sendable {
         guard event.keyCode < 128 else { return .passThrough }
         let index = Int(event.keyCode)
         let expiredBit = UInt64(1) << (index % 64)
-        if (index < 64 ? expiredRemotePresses.low : expiredRemotePresses.high) & expiredBit != 0 {
+        if (index < 64 ? expiredPresses.low : expiredPresses.high) & expiredBit != 0 {
             if event.isRepeat && event.phase == .down { return .suppress }
-            if index < 64 { expiredRemotePresses.low &= ~expiredBit }
-            else { expiredRemotePresses.high &= ~expiredBit }
+            if index < 64 { expiredPresses.low &= ~expiredBit }
+            else { expiredPresses.high &= ~expiredBit }
             if event.phase == .up { return .suppress }
         }
 
@@ -241,6 +316,7 @@ public struct KeyboardEventProcessor: Sendable {
         if let press = presses[index] {
             if event.phase == .up {
                 presses[index] = nil; pressCount -= 1
+                if pressCount == 0 { nextPhysicalCheck = nil }
                 if pressCount == 0, observedNeutralEdge, event.modifiers.isEmpty, modifiers.aggregate.isEmpty {
                     modifiers.reset(); awaitingNeutral = false; observedNeutralEdge = false
                 }

@@ -2,6 +2,142 @@ import Testing
 @testable import BridgeCore
 
 struct InputEdgeRecoveryTests {
+    private func localProcessor() -> KeyboardEventProcessor {
+        var p = KeyboardEventProcessor()
+        p.configure(context: .init(processID: 123, bundleID: "test", mode: .macOS),
+                    enabled: true, layoutSupported: true)
+        p.reconcileNeutralHardware()
+        _ = p.process(.init(.flagsChanged, keyCode: 59, modifiers: .control,
+                            modifierSide: .leftControl, modifierDown: true))
+        return p
+    }
+
+    @Test func lostPowerUpCannotOccupyAPressOrInvalidateTheNextShortcut() {
+        var p = localProcessor()
+        for phase: KeyPhase in [.down, .flagsChanged, .down] {
+            #expect(p.process(.init(phase, keyCode: 127)) == .passThrough)
+            #expect(p.processIndependentSource(.init(phase, keyCode: 127)) == .passThrough)
+        }
+        #expect(p.modifiers.aggregate == .control && p.activePressCount == 0)
+        #expect(p.process(.init(.down, keyCode: 8, modifiers: .control)) ==
+            .rewrite(keyCode: 8, modifiers: .command, ruleID: "windows.copy"))
+    }
+
+    @Test func timeoutRetiresOnlyTheMissingTranslatedUpOnce() {
+        var p = localProcessor()
+        let down = KeyboardEvent(.down, keyCode: 16, modifiers: .control)
+        let expected = p.process(down)
+        p.trackPhysicalShortcut(key: 16, now: 10)
+        var queries = [UInt16](), releases = [UInt16]()
+        func sample(_ now: Double, held: Bool) {
+            p.checkPhysicalShortcuts(at: now, isDown: { key in
+                queries.append(key); return held
+            }) { key, flags, pid in
+                #expect(pid == 123 && flags == [.command, .shift])
+                releases.append(key)
+            }
+        }
+        sample(12.99, held: false)
+        #expect(queries.isEmpty && p.nextPhysicalCheck == 13)
+        sample(13, held: true)
+        sample(16, held: false)
+        #expect(releases.isEmpty && p.activePressCount == 1)
+        sample(16.05, held: false)
+        sample(16.11, held: true)
+        #expect(releases.isEmpty)
+        sample(19.12, held: false)
+        sample(19.23, held: false)
+        sample(40, held: false)
+        #expect(queries == [16, 16, 16, 16, 16])
+        #expect(releases == [6] && p.nextPhysicalCheck == nil && p.activePressCount == 0)
+        #expect(p.process(.init(.down, keyCode: 16, modifiers: .control, isRepeat: true)) == .suppress)
+        #expect(p.process(.init(.up, keyCode: 16)) == .suppress)
+        #expect(p.process(down) == expected)
+    }
+
+    @Test func neutralModifierRecoveryDoesNotForgetAHeldLetterOrDrainTwice() {
+        var p = localProcessor()
+        _ = p.process(.init(.down, keyCode: 8, modifiers: .control))
+        p.trackPhysicalShortcut(key: 8, now: 0)
+        p.reconcileNeutralModifiers()
+        #expect(p.activePressCount == 1 && !p.isAwaitingNeutral && p.modifiers.aggregate.isEmpty)
+        #expect(p.process(.init(.down, keyCode: 8, isRepeat: true)) == .suppress)
+        var releases = 0
+        p.drainTranslatedReleases { _, _, _ in releases += 1 }
+        p.invalidate()
+        p.reconcileNeutralModifiers()
+        #expect(p.activePressCount == 0)
+        #expect(p.process(.init(.down, keyCode: 8, isRepeat: true)) == .suppress)
+        p.checkPhysicalShortcuts(at: 100, isDown: { _ in false }) { _, _, _ in releases += 1 }
+        #expect(p.process(.init(.up, keyCode: 8)) == .suppress)
+        #expect(releases == 1 && p.activePressCount == 0 && p.nextPhysicalCheck == nil)
+    }
+
+    @Test func missedPlainUpIsDiscardedWithoutConsumingOrdinaryInput() {
+        var p = KeyboardEventProcessor()
+        p.configure(context: .init(processID: 1, bundleID: "test", mode: .macOS),
+                    enabled: true, layoutSupported: true)
+        p.reconcileNeutralHardware()
+        #expect(p.process(.init(.down, keyCode: 8)) == .passThrough)
+        p.invalidate()
+        p.reconcileNeutralModifiers()
+        #expect(p.activePressCount == 0 && p.nextPhysicalCheck == nil)
+        #expect(p.process(.init(.down, keyCode: 8, isRepeat: true)) == .passThrough)
+        #expect(p.process(.init(.up, keyCode: 8)) == .passThrough)
+    }
+
+    @Test func repeatOrFreshDownCancelsAnOlderReleaseCandidate() {
+        var p = localProcessor()
+        var down = KeyboardEvent(.down, keyCode: 8, modifiers: .control)
+        down.timestamp = 1
+        let expected = p.process(down)
+        p.trackPhysicalShortcut(key: 8, now: 0)
+        var releases = 0
+        func sample(_ now: Double) {
+            p.checkPhysicalShortcuts(at: now, isDown: { _ in false }) { _, _, _ in releases += 1 }
+        }
+        sample(3)
+        #expect(p.process(.init(.down, keyCode: 8, modifiers: .control, isRepeat: true)) == expected)
+        p.trackPhysicalShortcut(key: 8, now: 3.05)
+        sample(3.2)
+        #expect(releases == 0 && p.activePressCount == 1)
+        sample(6.1)
+        down.timestamp = 3
+        let next = p.process(down) { _, _, _ in releases += 1 }
+        p.trackPhysicalShortcut(key: 8, now: 6.15)
+        sample(6.3)
+        #expect(releases == 1 && next == expected && p.activePressCount == 1)
+        down.phase = .up; down.timestamp = 4
+        #expect(p.process(down) == expected)
+        sample(100)
+        #expect(releases == 1 && p.activePressCount == 0 && p.nextPhysicalCheck == nil)
+    }
+
+    @Test func unownedKeysAreNeverProbedAndAnActionNeverGetsASyntheticUp() {
+        var p = KeyboardEventProcessor()
+        p.configure(context: .init(processID: 10, bundleID: "com.apple.finder", mode: .macOS),
+                    enabled: true, layoutSupported: true, finderEnabled: true)
+        p.reconcileNeutralHardware()
+        #expect(p.process(.init(.down, keyCode: 13)) == .passThrough)
+        p.trackPhysicalShortcut(key: 13, now: 0)
+        #expect(p.nextPhysicalCheck == nil)
+        _ = p.process(.init(.flagsChanged, keyCode: 59, modifiers: .control,
+                            modifierSide: .leftControl, modifierDown: true))
+        let cut = p.process(.init(.down, keyCode: 7, modifiers: .control))
+        guard case .action(.finder(.cut), _) = cut else { Issue.record("Expected Finder cut"); return }
+        p.trackPhysicalShortcut(key: 7, now: 1)
+        var checked = [UInt16](), released = [UInt16]()
+        for now in [4.0, 4.2] {
+            p.checkPhysicalShortcuts(at: now, isDown: { checked.append($0); return false }) {
+                key, _, _ in released.append(key)
+            }
+        }
+        #expect(checked == [7, 7] && released.isEmpty)
+        #expect(p.process(.init(.up, keyCode: 7)) == .suppress)
+        #expect(p.process(.init(.up, keyCode: 13)) == .passThrough)
+        #expect(p.activePressCount == 0 && p.nextPhysicalCheck == nil)
+    }
+
     @Test func timestampRetiresTheOldPairButRejectsDuplicateAndLateEvents() {
         var p = KeyboardEventProcessor()
         p.configure(context: .init(processID: 123, bundleID: "fixture", mode: .macOS), enabled: true, layoutSupported: true)

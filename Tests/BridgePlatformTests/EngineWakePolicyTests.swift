@@ -7,7 +7,7 @@ struct EngineWakePolicyTests {
         var previous = EngineStatus(); previous.tapActive = true; previous.awaitingNeutral = false
         var next = previous; next.processed = 10; next.translated = 3; next.maxMicroseconds = 12
         #expect(!InputEngine.requiresHostWake(previous: previous, next: next, everyChange: false))
-        // Live diagnostics or a pending Fn/Ctrl neutral check still observe every edge.
+        // Only live diagnostics request every change. Remapping has a separate readiness signal.
         #expect(InputEngine.requiresHostWake(previous: previous, next: next, everyChange: true))
         #expect(!InputEngine.requiresHostWake(previous: previous, next: previous, everyChange: true))
     }
@@ -17,7 +17,8 @@ struct EngineWakePolicyTests {
         let mutations: [(inout EngineStatus) -> Void] = [
             { $0.accessibility.toggle() }, { $0.listenAccess.toggle() }, { $0.postAccess.toggle() },
             { $0.secureInput.toggle() }, { $0.tapActive.toggle() }, { $0.awaitingNeutral.toggle() },
-            { $0.fault = "fault" }, { $0.emergencyPaused.toggle() }, { $0.manualPassThrough.toggle() },
+            { $0.fault = "fault" }, { $0.modifierWaitTimedOut.toggle() },
+            { $0.emergencyPaused.toggle() }, { $0.manualPassThrough.toggle() },
             { $0.backendIssue = "issue" }, { $0.actionStatus = "action" },
             { $0.diagnostics = [DiagnosticRecord(id: 1, rule: "rule", application: "app", microseconds: 1)] }
         ]

@@ -5,6 +5,52 @@ import BridgeCore
 @testable import BridgePlatform
 
 struct ModifierInputTests {
+    @Test func modifierGateIgnoresStuckPowerCapsAndOrdinaryKeysAfterWake() {
+        var queried: [CGKeyCode] = []
+        let modifiers: Set<CGKeyCode> = [54, 55, 56, 58, 59, 60, 61, 62, 63]
+        let neutral = HardwareModifierGate.isNeutral(flags: [.maskAlphaShift, .maskNumericPad]) { key in
+            queried.append(key)
+            // Simulate the worst case: 127 AND every unrelated key look down.
+            return !modifiers.contains(key)
+        }
+        #expect(neutral)
+        #expect(queried.count == 9 && Set(queried) == modifiers)
+        for held in modifiers {
+            let blocked = !HardwareModifierGate.isNeutral(flags: []) { $0 == held || $0 == 127 }
+            #expect(blocked)
+        }
+        for flag: CGEventFlags in [.maskSecondaryFn, .maskControl, .maskCommand, .maskAlternate, .maskShift] {
+            let blocked = !HardwareModifierGate.isNeutral(flags: flag) { _ in false }
+            #expect(blocked)
+        }
+    }
+
+    @Test func missedReleaseGetsBoundedRechecksWithoutAnIdleTimer() {
+        var retry = ModifierReleaseRetry()
+        #expect(retry.deadline == nil && !retry.timedOut)
+        retry.update(waiting: true, now: 10)
+        #expect(retry.deadline == 10.15)
+        retry.update(waiting: true, now: 10.1)
+        #expect(retry.deadline == 10.15)
+        retry.update(waiting: true, now: 10.15)
+        #expect(retry.deadline == 10.5)
+        retry.update(waiting: true, now: 11.7)
+        #expect(retry.deadline == 13)
+        for now: Double in [13, 30, 1000] {
+            retry.update(waiting: true, now: now)
+            #expect(retry.timedOut && retry.deadline == nil)
+        }
+        // Even after timeout, a real held modifier must still veto every write.
+        let held = !HardwareModifierGate.isNeutral(flags: []) { $0 == 63 }
+        #expect(held)
+        retry.update(waiting: false, now: 1001)
+        #expect(!retry.timedOut && retry.deadline == nil)
+        retry.update(waiting: true, now: 1002)
+        #expect(retry.deadline == 1002.15)
+        retry.update(waiting: false, now: 1002.2)
+        #expect(retry.deadline == nil)
+    }
+
     @Test func groupNeutralDoesNotRepairAnAlreadyUntrustedPhysicalState() {
         var state = ModifierStateMachine()
         state.observe(.leftControl, down: true, aggregate: .control)

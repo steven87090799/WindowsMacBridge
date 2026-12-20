@@ -34,11 +34,7 @@ private struct NativeKeyboardObservation: @unchecked Sendable {
         return cachedBootID
     }
     private var terminatedIDs: [UInt64] = []
-    public var keysNeutral: Bool {
-        let flags = CGEventSource.flagsState(.hidSystemState)
-        guard flags.intersection([.maskControl, .maskCommand, .maskAlternate, .maskShift, .maskSecondaryFn]).isEmpty else { return false }
-        return !(UInt16(0)..<128).contains { $0 != 57 && CGEventSource.keyState(.hidSystemState, key: $0) }
-    }
+    public var keysNeutral: Bool { HardwareModifierGate.isNeutral() }
     private let client: IOHIDEventSystemClient
     private var handles: [UInt64: IOHIDServiceClient] = [:]
     private var observation: NativeKeyboardObservation?
@@ -136,8 +132,9 @@ private struct NativeKeyboardObservation: @unchecked Sendable {
         // tables on the very handle being mutated and check neutrality last.
         guard let user = expected.userMapping, let modifiers = expected.modifierMapping,
               Self.decode(IOHIDServiceClientCopyProperty(service, kIOHIDUserKeyUsageMapKey as CFString)) == user,
-              Self.decode(IOHIDServiceClientCopyProperty(service, kIOHIDKeyboardModifierMappingPairsKey as CFString)) == modifiers,
-              keysNeutral else { return .conflict }
+              Self.decode(IOHIDServiceClientCopyProperty(service, kIOHIDKeyboardModifierMappingPairsKey as CFString)) == modifiers
+        else { return .conflict }
+        guard keysNeutral else { return .modifiersHeld }
         return IOHIDServiceClientSetProperty(service, kIOHIDUserKeyUsageMapKey as CFString, value as CFArray)
             ? .submitted : .rejected
     }

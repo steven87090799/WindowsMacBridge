@@ -77,6 +77,7 @@ public struct EngineStatus: Equatable, Sendable {
     public var secureInput = false
     public var tapActive = false
     public var awaitingNeutral = true
+    public var modifierWaitTimedOut = false
     public var fault: String?
     public var emergencyPaused = false
     public var manualPassThrough = false
@@ -161,6 +162,8 @@ public final class InputEngine: @unchecked Sendable {
     private var policyGeneration: UInt64 = 0
     private var expiryTimer: Timer?
     private var expiryDeadline: Double?
+    private var modifierRetry = ModifierReleaseRetry()
+    private var heldModifierDeadline: Double?
     /// Sample ordinary local edges after the callback. Permission reads (AX, Input
     /// Monitoring, posting) on that path run at most once per interval; every
     /// configuration change, host maintenance and tap-disable event forces one.
@@ -396,6 +399,13 @@ public final class InputEngine: @unchecked Sendable {
         }
         if configuration.context != next.context { deliveryContext = nil }
         else if recipientChanged { deliveryContext = refreshed }
+        if configuration.restartToken != next.restartToken ||
+            configuration.sessionActive != next.sessionActive ||
+            configuration.nativeMappingAwaitingNeutral != next.nativeMappingAwaitingNeutral ||
+            configuration.enabled != next.enabled {
+            modifierRetry = ModifierReleaseRetry()
+            heldModifierDeadline = nil
+        }
         configuration = next
 
         if configuration.restartToken != lastRestart || configuration.sessionActive != lastSessionActive {
@@ -570,12 +580,9 @@ public final class InputEngine: @unchecked Sendable {
             createTap()
         }
         configureProcessor(maintenance: true)
-        if (configuration.physicalBackend == .eventTap || configuration.destinationSemantics) && tap != nil && configuration.enabled && configuration.sessionActive && status.accessibility &&
-            !status.secureInput && processor.isAwaitingNeutral && hardwareIsNeutral() {
-            processor.reconcileNeutralHardware()
-        }
         status.tapActive = tap.map { CGEvent.tapIsEnabled(tap: $0) } == true &&
             pointerTap.map { CGEvent.tapIsEnabled(tap: $0) } == true
+        let mappingReady = maintainLocalInput(now: now)
         status.awaitingNeutral = processor.isAwaitingNeutral
         status.processed = processor.processedCount &+ remote.processedCount
         status.translated = processor.translatedCount &+ remote.translatedCount
@@ -594,8 +601,8 @@ public final class InputEngine: @unchecked Sendable {
             mailbox.drainedRevision = revision
         }
         mailbox.lock.unlock()
-        if Self.requiresHostWake(previous: previous, next: status,
-                                 everyChange: diagnostics.isActive(at: now) || configuration.nativeMappingAwaitingNeutral) {
+        if mappingReady || Self.requiresHostWake(previous: previous, next: status,
+                                                 everyChange: diagnostics.isActive(at: now)) {
             notifyActivity()
         }
         scheduleExpiry()
@@ -603,7 +610,8 @@ public final class InputEngine: @unchecked Sendable {
     /// Counters advance on every key edge. Waking the host for them ran a full
     /// MainActor tick (TCC reads, policy, registry, SwiftUI publish) per keystroke.
     /// They are still published with the next material change or on request.
-    /// Live diagnostics and a pending Fn/Ctrl neutral check still need key edges.
+    /// Live diagnostics need every change. A pending remap wakes separately
+    /// when its modifiers are up, even if the last release event was lost.
     static func requiresHostWake(previous: EngineStatus, next: EngineStatus, everyChange: Bool) -> Bool {
         if everyChange { return previous != next }
         var before = previous, after = next
@@ -615,15 +623,56 @@ public final class InputEngine: @unchecked Sendable {
     private var hasInputAuthorization: Bool {
         status.listenAccess
     }
-    /// One shared one-shot timer for held remote keys and diagnostic expiry.
+    /// Only the input run loop reads HID state here. Releasing a modifier is
+    /// independent from releasing a letter, a remote stream or a seized device.
+    private func maintainLocalInput(now: Double) -> Bool {
+        let readable = configuration.sessionActive && status.listenAccess && !status.secureInput
+        let active = readable && configuration.enabled && status.tapActive && status.accessibility &&
+            status.postAccess && status.fault == nil && !status.emergencyPaused &&
+            (configuration.physicalBackend == .eventTap || configuration.acceptsDestinationHID)
+        let mapping = readable && configuration.nativeMappingAwaitingNeutral
+        let waiting = active && processor.isAwaitingNeutral
+        let staleModifier = active && heldModifierDeadline.map { now >= $0 } == true
+        if !active || staleModifier { heldModifierDeadline = nil }
+        let neutral = (mapping || waiting || staleModifier) && HardwareModifierGate.isNeutral()
+        if active && neutral && (waiting || staleModifier) {
+            processor.reconcileNeutralModifiers()
+            // The native modifier is already up. Forget a missed switcher
+            // edge without injecting a global modifier change.
+            appSwitch = NativeAppSwitchLatch()
+            heldModifierDeadline = nil
+        }
+        modifierRetry.update(waiting: (mapping || waiting) && !neutral, now: now)
+        status.modifierWaitTimedOut = modifierRetry.timedOut
+        if active && configuration.physicalBackend == .eventTap {
+            let target = (deliveryContext ?? configuration.context).processID
+            processor.checkPhysicalShortcuts(at: now, isDown: {
+                CGEventSource.keyState(.hidSystemState, key: $0)
+            }) { key, flags, pid in
+                guard pid > 0, pid == target, releaseCount < releases.count else {
+                    status.suppressedReleases &+= 1; return
+                }
+                releases[releaseCount] = (key, flags, pid); releaseCount += 1
+            }
+            deliverReleases()
+        }
+        return mapping && neutral
+    }
+
+    /// One shared one-shot timer for pending recovery, remote keys and diagnostics.
     /// This also releases diagnostic storage while input and the host are idle.
     private func scheduleExpiry() {
-        let deadline: Double?
-        switch (remote.nextExpiry, diagnostics.deadline) {
-        case let (a?, b?): deadline = min(a, b)
-        case let (a?, nil): deadline = a
-        case let (nil, b?): deadline = b
-        case (nil, nil): deadline = nil
+        var deadline = remote.nextExpiry
+        func include(_ other: Double?) {
+            if let other { deadline = min(deadline ?? other, other) }
+        }
+        include(diagnostics.deadline)
+        include(modifierRetry.deadline)
+        include(heldModifierDeadline)
+        if status.tapActive && configuration.enabled && configuration.sessionActive &&
+            configuration.physicalBackend == .eventTap && !status.secureInput &&
+            !status.emergencyPaused && status.fault == nil {
+            include(processor.nextPhysicalCheck)
         }
         if deadline == expiryDeadline, deadline == nil || expiryTimer?.isValid == true { return }
         expiryTimer?.invalidate(); expiryTimer = nil; expiryDeadline = deadline
@@ -632,15 +681,6 @@ public final class InputEngine: @unchecked Sendable {
             autoreleasepool { self?.expiryDeadline = nil; self?.tick() }
         }
         expiryTimer = timer; RunLoop.current.add(timer, forMode: .common)
-    }
-
-    private func hardwareIsNeutral() -> Bool {
-        let flags = CGEventSource.flagsState(.hidSystemState)
-        if !Self.modifiers(flags).isEmpty { return false }
-        for key in UInt16(0)..<128 where key != 57 { // Caps Lock is a latch, not a held modifier.
-            if CGEventSource.keyState(.hidSystemState, key: key) { return false }
-        }
-        return true
     }
 
     private func createTap() {
@@ -771,6 +811,7 @@ public final class InputEngine: @unchecked Sendable {
             return Unmanaged.passUnretained(event)
         }
         let key = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
+        guard key != KeyboardEventProcessor.powerKey else { return Unmanaged.passUnretained(event) }
         let flags = Self.modifiers(event.flags)
         let trace = diagnostics.deadline != nil && diagnostics.isActive(at: ProcessInfo.processInfo.systemUptime) &&
             Self.tracesShortcutInput(type: type, key: key, flags: flags,
@@ -831,12 +872,16 @@ public final class InputEngine: @unchecked Sendable {
             return Unmanaged.passUnretained(event)
         }
         traceResult = "recipient-filter"
+        let oldPhysicalCheck = processor.nextPhysicalCheck
+        let oldModifierDeadline = heldModifierDeadline
         // Keep release, remote expiry and neutral transitions immediate. Ordinary
         // local counters can wait until the next sampled edge or explicit pull.
         defer {
             let now = ProcessInfo.processInfo.systemUptime
-            if incoming || releaseCount > 0 || processor.isAwaitingNeutral || status.awaitingNeutral ||
-                (configuration.nativeMappingAwaitingNeutral && type != .keyDown) ||
+            if incoming || releaseCount > 0 || processor.isAwaitingNeutral != status.awaitingNeutral ||
+                oldPhysicalCheck != processor.nextPhysicalCheck || oldModifierDeadline != heldModifierDeadline ||
+                ((configuration.nativeMappingAwaitingNeutral || processor.isAwaitingNeutral) &&
+                 type == .flagsChanged && HardwareModifierGate.keys.contains(key)) ||
                 now - lastCounterTick >= (configuration.diagnostics ? 0.1 : 0.25) ||
                 now - lastAuthorizationCheck >= Self.keyEdgeAuthorizationInterval {
                 keyEdgeWake = true
@@ -906,6 +951,10 @@ public final class InputEngine: @unchecked Sendable {
         if physical {
             routed.decision = appSwitch.apply(routed.decision, event: normalized, state: processor.modifiers,
                                              target: (deliveryContext ?? configuration.context).processID)
+            if configuration.physicalBackend == .eventTap, phase == .flagsChanged, side != nil {
+                heldModifierDeadline = flags.isEmpty ? nil :
+                    ProcessInfo.processInfo.systemUptime + KeyboardEventProcessor.physicalReleaseDelay
+            }
         }
         var decision = routed.decision
         if phase == .down, configuration.finderEnabled, configuration.context.bundleID == "com.apple.finder",
@@ -986,6 +1035,13 @@ public final class InputEngine: @unchecked Sendable {
                 diagnostics.isActive(at: ProcessInfo.processInfo.systemUptime) {
                 appendDiagnostic(rule: ruleID, application: (deliveryContext ?? configuration.context).bundleID,
                     microseconds: Double(DispatchTime.now().uptimeNanoseconds - start) / 1000)
+            }
+        }
+        if physical && phase == .down && configuration.physicalBackend == .eventTap {
+            switch decision {
+            case .rewrite, .suppress:
+                processor.trackPhysicalShortcut(key: key, now: ProcessInfo.processInfo.systemUptime)
+            default: break
             }
         }
         return result
