@@ -4,17 +4,9 @@ import Testing
 import BridgeCore
 @testable import BridgePlatform
 
-private actor DeferredTerminalSelection {
-    var continuation: CheckedContinuation<TerminalSelectionState, Never>?
-    var ready: Bool { continuation != nil }
-    func read() async -> TerminalSelectionState {
-        await withCheckedContinuation { continuation = $0 }
-    }
-    func finish() { continuation?.resume(returning: .empty); continuation = nil }
-}
 private actor TerminalSelectionCounter {
     var calls = 0
-    func read() -> TerminalSelectionState { calls += 1; return .empty }
+    func read(_ result: TerminalSelectionState = .empty) -> TerminalSelectionState { calls += 1; return result }
 }
 private final class TerminalCopyClock: @unchecked Sendable {
     private let lock = NSLock()
@@ -32,38 +24,58 @@ private final class TerminalCopyClock: @unchecked Sendable {
 
     @Test(arguments: TerminalSelectionState.allCases)
     func legacyTerminalActionAlwaysCopiesWithoutInspectingSelection(state: TerminalSelectionState) async throws {
+        let reader = TerminalSelectionCounter()
         var output: [Modifiers] = []
         let dispatcher = ShortcutActionDispatcher(marker: 1, authorization: { _ in true }, clock: { 0 },
-            terminalSelection: { _ in state }, terminalKeyEmitter: { key, flags, target in
+            terminalSelection: { _ in await reader.read(state) }, terminalKeyEmitter: { key, flags, target in
                 #expect(key == 8 && target.mode == .terminal); output.append(flags); return true
             })
         dispatcher.update(context: context, enabled: true)
         #expect(dispatcher.submit(.terminalCopyOrInterrupt, context: context))
         try await wait(dispatcher)
         #expect(output == [.command])
+        #expect(await reader.calls == 0)
         #expect(dispatcher.status().isEmpty)
     }
 
-    @Test(arguments: ["pause", "local", "permission", "context", "deadline", "source"])
-    func staleSelectionNeverInterruptsAfterWorkIsRevoked(change: String) async throws {
-        let reader = DeferredTerminalSelection(), clock = TerminalCopyClock()
+    @Test(arguments: ["pause", "local", "permission", "context", "source"], [false, true])
+    func revokedTerminalActionStaysSilent(change: String, expired: Bool) async throws {
+        let reader = TerminalSelectionCounter(), clock = TerminalCopyClock()
         var authorized = true, output: [Modifiers] = []
         let dispatcher = ShortcutActionDispatcher(marker: 1, authorization: { _ in authorized }, clock: { clock.read() },
             terminalSelection: { _ in await reader.read() }, terminalKeyEmitter: { _, flags, _ in output.append(flags); return true })
         dispatcher.update(context: context, enabled: true)
         let origin = SourceWorkGate()
         let source: SourceWorkToken? = change == "source" ? .init(origin: origin, frame: .init()) : nil
-        #expect(dispatcher.submit(.terminalCopyOrInterrupt, context: context, source: source))
+        try #require(dispatcher.submit(.terminalCopyOrInterrupt, context: context, source: source))
         switch change {
         case "pause": dispatcher.cancelPending(disable: true)
         case "local": dispatcher.cancelLocalPending()
         case "permission": authorized = false
         case "context": dispatcher.update(context: .init(processID: 456, mode: .terminal), enabled: true)
-        case "deadline": clock.expire()
         default: origin.invalidate()
         }
+        if expired { clock.expire() }
         try await wait(dispatcher)
-        #expect(output.isEmpty && dispatcher.status().isEmpty)
+        #expect(output.isEmpty)
+        #expect(await reader.calls == 0)
+        #expect(dispatcher.status().isEmpty)
+    }
+
+    @Test func expiredTerminalActionReportsTimeoutWithoutSendingKeys() async throws {
+        let reader = TerminalSelectionCounter(), clock = TerminalCopyClock()
+        var output: [Modifiers] = []
+        let dispatcher = ShortcutActionDispatcher(marker: 1, authorization: { _ in true }, clock: { clock.read() },
+            terminalSelection: { _ in await reader.read() }, terminalKeyEmitter: { _, flags, _ in output.append(flags); return true })
+        dispatcher.update(context: context, enabled: true)
+        try #require(dispatcher.submit(.terminalCopyOrInterrupt, context: context))
+        // Expiry while still authorized is visible. A revoked request above
+        // must neither emit keys nor publish a notice in the next context.
+        clock.expire()
+        try await wait(dispatcher)
+        #expect(output.isEmpty)
+        #expect(await reader.calls == 0)
+        #expect(dispatcher.status() == "動作已逾時，請確認焦點後再試。")
     }
 
     @Test func nonTerminalCannotRequestSelectionAwareInterrupt() async throws {
