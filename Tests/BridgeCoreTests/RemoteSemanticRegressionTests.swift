@@ -154,6 +154,71 @@ struct RemoteSemanticRegressionTests {
         #expect(mixed.process(.init(.down, keyCode: 8, modifiers: .control), evidence: evidence).decision == .passThrough)
     }
 
+    @Test(arguments: [59.999, 60.0, 61.0])
+    func idleFinderStreamDoesNotCarryAnOldMoveIntoTheNextSession(gap: Double) throws {
+        var config = SourceTranslationConfiguration()
+        config.context = .init(processID: 1, bundleID: "com.apple.finder", mode: .macOS)
+        config.enabled = true; config.layoutSupported = true; config.finderEnabled = true
+        let host = RemoteProducer(processID: 42, identity: "google", session: 1, revision: 1,
+            transport: .googleRemoteDesktop, confidence: .known, independentFlags: true)
+        var r = RemoteSourceRouter()
+        r.update(.init(producers: [host]), configuration: config)
+        let x = r.process(.init(.down, keyCode: 7, modifiers: .control), evidence: evidence, now: 1)
+        guard case .action(.finder(.cut), _) = x.decision else { Issue.record("Expected cut"); return }
+        let original = try #require(x.validity)
+        _ = r.process(.init(.up, keyCode: 7), evidence: evidence, now: 2)
+        #expect(r.nextExpiry == nil)
+        let other = InputOriginEvidence(processID: 42, stateID: 77)
+        let peer = r.process(.init(.down, keyCode: 123, modifiers: .control), evidence: other, now: 2)
+        _ = r.process(.init(.up, keyCode: 123), evidence: other, now: 2)
+        // A global clipboard ticket does not belong to this other stream.
+        _ = r.process(.init(.down, keyCode: 123, modifiers: .control), evidence: other, now: 2 + gap)
+        _ = r.process(.init(.up, keyCode: 123), evidence: other, now: 2 + gap)
+        // Even a modifier event arriving before V must break continuity.
+        _ = r.process(.init(.flagsChanged, keyCode: 59, modifiers: .control,
+            modifierSide: .leftControl, modifierDown: true), evidence: evidence, now: 2 + gap)
+        let v = r.process(.init(.down, keyCode: 9, modifiers: .control), evidence: evidence, now: 2.1 + gap)
+        guard case .action(.finder(.paste), _) = v.decision else { Issue.record("Expected paste validation"); return }
+        #expect(original.isCurrent == (gap < 60))
+        #expect((original == v.validity) == (gap < 60))
+        #expect(host.work.isCurrent && v.validity?.isCurrent == true && peer.validity?.isCurrent == true)
+    }
+
+    @Test func lateRemoteRepeatCannotRenewAnExpiredHeldPressBeforeTimerRuns() {
+        var r = router()
+        let down = r.process(.init(.down, keyCode: 8, modifiers: .control), evidence: evidence, now: 10)
+        var released = [UInt16]()
+        let late = r.process(.init(.down, keyCode: 8, modifiers: .control, isRepeat: true),
+                             evidence: evidence, now: 70) { key, _, _ in released.append(key) }
+        #expect(late.decision == .suppress)
+        #expect(down.validity?.isCurrent == false && late.validity?.isCurrent == true)
+        #expect(r.process(.init(.up, keyCode: 8), evidence: evidence, now: 71).decision == .suppress)
+        r.expire(at: 72) { key, _, _ in released.append(key) }
+        #expect(released == [8])
+        #expect(r.process(.init(.down, keyCode: 8, modifiers: .control), evidence: evidence, now: 73).decision == down.decision)
+    }
+
+    @Test func delayedExpiryReleasesOnlyTheOwnedSwitcherSideAndIgnoresPower() {
+        var r = router(semantics: .windows)
+        _ = r.process(.init(.flagsChanged, keyCode: 54, modifiers: .command,
+            modifierSide: .rightCommand, modifierDown: true), evidence: evidence, now: 1)
+        _ = r.process(.init(.down, keyCode: 48, modifiers: .command), evidence: evidence, now: 2)
+        _ = r.process(.init(.up, keyCode: 48, modifiers: .command), evidence: evidence, now: 3)
+        #expect(r.hasNativeAppSwitchSession(evidence, now: 3))
+        #expect(r.hasNativeAppSwitchSession(evidence, now: 62.999))
+        #expect(!r.hasNativeAppSwitchSession(evidence, now: 63))
+        #expect(r.process(.init(.down, keyCode: 127), evidence: evidence, now: 62).decision == .passThrough)
+        #expect(r.nextExpiry == 63)
+        var released = [UInt16]()
+        let next = r.process(.init(.down, keyCode: 8, modifiers: .control), evidence: evidence, now: 63) {
+            key, flags, _ in
+            released.append(key)
+            #expect(flags.isEmpty)
+        }
+        #expect(released == [54] && !r.hasNativeAppSwitchSession(evidence, now: 63))
+        #expect(next.decision == .rewrite(keyCode: 8, modifiers: .command, ruleID: "windows.copy"))
+    }
+
     @Test func googleRawWindowsSemanticMatrixPairsEveryDownAndUp() {
         let cases: [(UInt16, Modifiers, UInt16, Modifiers)] = [
             (8,.control,8,.command), (9,.control,9,.command), (7,.control,7,.command), (0,.control,0,.command),
@@ -287,15 +352,15 @@ struct RemoteSemanticRegressionTests {
     }
     @Test func rightAltAppSwitchLossReleasesItsCommandSideAndRevokesWork() {
         var r = router(semantics: .windows)
-        #expect(!r.hasNativeAppSwitchSession(evidence))
+        #expect(!r.hasNativeAppSwitchSession(evidence, now: 0))
         edge(&r, side: .rightCommand, key: 54, flags: .command, down: true)
         let work = r.process(.init(.down, keyCode: 48, modifiers: .command), evidence: evidence)
-        #expect(r.hasNativeAppSwitchSession(evidence))
-        #expect(!r.hasNativeAppSwitchSession(.init(processID: 43, stateID: 0)))
+        #expect(r.hasNativeAppSwitchSession(evidence, now: 0))
+        #expect(!r.hasNativeAppSwitchSession(.init(processID: 43, stateID: 0), now: 0))
         _ = r.process(.init(.up, keyCode: 48, modifiers: .command), evidence: evidence)
         var releases = [UInt16]()
         r.invalidate { key, _, _ in releases.append(key) }
-        #expect(!r.hasNativeAppSwitchSession(evidence))
+        #expect(!r.hasNativeAppSwitchSession(evidence, now: 0))
         #expect(releases == [54] && work.validity?.isCurrent == false)
     }
     @Test func hostTransitionsRevokeRemoteJobsAndNeverReviveHeldShortcut() {

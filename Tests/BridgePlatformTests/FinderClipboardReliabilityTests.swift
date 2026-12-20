@@ -31,7 +31,8 @@ private final class ClipboardDeadlineClock: @unchecked Sendable {
     private let lock = NSLock()
     private var value: Double = 0
     func read() -> Double { lock.lock(); defer { lock.unlock() }; return value }
-    func expire() { lock.lock(); value = 1; lock.unlock() }
+    func set(_ time: Double) { lock.lock(); value = time; lock.unlock() }
+    func expire() { set(1) }
 }
 
 /// Private pasteboards and injected emitters keep file-move tests away from
@@ -216,7 +217,7 @@ private final class ClipboardDeadlineClock: @unchecked Sendable {
     func pasteRetriesTransientFinderFocusWithoutGuessingTheDestination(destination: FinderFocus) async throws {
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
-        let focus = ClipboardFinderFocusSequence([.files, .unknown, destination])
+        let focus = ClipboardFinderFocusSequence([.files, .unknown, destination, destination])
         var output: [Modifiers] = []
         let dispatcher = ShortcutActionDispatcher(marker: 1, authorization: { _ in true }, clock: { 0 },
             keyEmitter: { key, flags, _ in
@@ -233,6 +234,70 @@ private final class ClipboardDeadlineClock: @unchecked Sendable {
         try await wait(dispatcher)
         let paste: Modifiers = destination == .folder ? [.command, .option] : .command
         #expect(output == (destination == .unknown ? [.command] : [.command, paste]))
+        #expect(!dispatcher.hasPendingFinderCut)
+    }
+
+    @Test(arguments: [FinderFocus.text, .files, .unknown, .folder])
+    func moveRechecksTheDestinationAfterReadingPromisedFiles(finalFocus: FinderFocus) async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        // No notification arrives. Only a second target read can catch a
+        // change between the initial paste lookup and the end of the URL read.
+        let focus = ClipboardFinderFocusSequence([.files, .folder, finalFocus])
+        var output: [Shortcut] = []
+        let dispatcher = ShortcutActionDispatcher(marker: 1, authorization: { _ in true }, clock: { 0 },
+            keyEmitter: { key, flags, _ in
+                output.append(.init(keyCode: key, modifiers: flags))
+                if key == 8 {
+                    board.declareTypes([.fileURL], owner: nil)
+                    board.setString("file:///one", forType: .fileURL)
+                }
+                return true
+            }, finderPasteboard: { board }, finderFocus: { _ in await focus.read() },
+            finderSelection: { [URL(fileURLWithPath: "/one")] })
+        dispatcher.update(context: context, enabled: true, finderEnabled: true)
+        try #require(dispatcher.submit(.finder(.cut), context: context))
+        try await wait(dispatcher)
+        try #require(dispatcher.hasPendingFinderCut)
+        try #require(dispatcher.submit(.finder(.paste), context: context))
+        try await wait(dispatcher)
+        var expected = [Shortcut(keyCode: 8, modifiers: .command)]
+        if finalFocus == .folder { expected.append(.init(keyCode: 9, modifiers: [.command, .option])) }
+        #expect(output == expected)
+        #expect(!dispatcher.hasPendingFinderCut)
+    }
+
+    @Test(arguments: [299.999, 300.0])
+    func moveTicketCanExpireDuringFinalTargetCheck(completionTime: Double) async throws {
+        let board = NSPasteboard.withUniqueName(), clock = ClipboardDeadlineClock()
+        defer { board.releaseGlobally() }
+        let focus = ClipboardFinderFocusSequence([.files, .folder, .folder])
+        var output: [Modifiers] = []
+        let dispatcher = ShortcutActionDispatcher(marker: 1, authorization: { _ in true }, clock: { clock.read() },
+            keyEmitter: { key, flags, _ in
+                output.append(flags)
+                if key == 8 {
+                    board.declareTypes([.fileURL], owner: nil)
+                    board.setString("file:///one", forType: .fileURL)
+                }
+                return true
+            }, finderPasteboard: { board }, finderFocus: { _ in
+                let result = await focus.read()
+                if result == .folder {
+                    if clock.read() == 299.8 { clock.set(299.9) }
+                    else { clock.set(completionTime) }
+                }
+                return result
+            }, finderSelection: { [URL(fileURLWithPath: "/one")] })
+        dispatcher.update(context: context, enabled: true, finderEnabled: true)
+        try #require(dispatcher.submit(.finder(.cut), context: context))
+        try await wait(dispatcher)
+        try #require(dispatcher.hasPendingFinderCut)
+        clock.set(299.8)
+        try #require(dispatcher.submit(.finder(.paste), context: context))
+        try await wait(dispatcher)
+        #expect(clock.read() == completionTime)
+        #expect(output == (completionTime < 300 ? [.command, [.option, .command]] : [.command]))
         #expect(!dispatcher.hasPendingFinderCut)
     }
 
@@ -345,13 +410,14 @@ private final class ClipboardDeadlineClock: @unchecked Sendable {
         #expect(output == [8] && !dispatcher.hasPendingFinderCut)
     }
 
-    @Test(arguments: [3, 4])
+    @Test(arguments: [3, 4, 5])
     func changedBoardBeforeOrAfterMoveDigestCheckCancelsPaste(at check: Int) async throws {
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
         var output: [UInt16] = []
         // Paste checks the request on dequeue, after focus, before the
-        // background digest read and again inside emit before posting.
+        // background digest read, before rechecking the destination and
+        // again inside emit before posting.
         var checks: Int?
         let dispatcher = ShortcutActionDispatcher(marker: 1, authorization: { _ in
             if let count = checks {

@@ -901,10 +901,15 @@ public final class InputEngine: @unchecked Sendable {
         // Modifier edges and owned ups still reconcile state across missing recipients.
         // A new shortcut requires a known local recipient; only an existing native switcher
         // can accept another Tab while WindowServer has temporarily no App recipient.
-        let nativeTabHeld = physical ? appSwitch.isActive(for: (deliveryContext ?? configuration.context).processID) : remote.hasNativeAppSwitchSession(evidence)
-        if phase == .down && !DestinationSemanticPolicy.acceptsKeyDown(target: recipient,
-            foreground: configuration.context.processID, key: key, nativeTabHeld: nativeTabHeld) {
-            return Unmanaged.passUnretained(event)
+        let remoteNow = incoming ? ProcessInfo.processInfo.systemUptime : 0
+        if phase == .down {
+            let nativeTabHeld = recipient == 0 && key == 48 &&
+                (physical ? appSwitch.isActive(for: (deliveryContext ?? configuration.context).processID) :
+                    remote.hasNativeAppSwitchSession(evidence, now: remoteNow))
+            guard DestinationSemanticPolicy.acceptsKeyDown(target: recipient,
+                foreground: configuration.context.processID, key: key, nativeTabHeld: nativeTabHeld) else {
+                return Unmanaged.passUnretained(event)
+            }
         }
         if recipient > 0 {
             let resolved = DestinationSemanticPolicy.context(target: recipient,
@@ -939,6 +944,17 @@ public final class InputEngine: @unchecked Sendable {
         // Retire a missing up before returning a fresh down for the same
         // recipient. Never emit cleanup into another process after a switch.
         func retire(_ key: UInt16, _ flags: Modifiers, _ pid: Int32) {
+            // A remote app switch may expire just before its timer fires.
+            // Match deliverReleases(): only its latched Command side belongs
+            // to the native session, never a keyUp in the receiving app.
+            if key == 54 || key == 55 {
+                guard let event = NativeSessionEmitter.prepare(type: .flagsChanged, keyCode: key,
+                                                               modifiers: flags, marker: marker) else {
+                    status.suppressedReleases &+= 1; return
+                }
+                event.post(tap: .cgSessionEventTap)
+                return
+            }
             guard pid > 0, pid == recipient,
                   let up = NativeSessionEmitter.prepare(type: .keyUp, keyCode: key, modifiers: flags, marker: marker) else {
                 status.suppressedReleases &+= 1; return
@@ -947,7 +963,7 @@ public final class InputEngine: @unchecked Sendable {
         }
         var routed = physical ? RoutedInputDecision(destinationPhysical ?
             processor.processIndependentSource(normalized, retire: retire) : processor.process(normalized, retire: retire)) :
-            remote.process(normalized, evidence: evidence, now: ProcessInfo.processInfo.systemUptime, retire: retire)
+            remote.process(normalized, evidence: evidence, now: remoteNow, retire: retire)
         if physical {
             routed.decision = appSwitch.apply(routed.decision, event: normalized, state: processor.modifiers,
                                              target: (deliveryContext ?? configuration.context).processID)

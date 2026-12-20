@@ -280,8 +280,9 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
     @MainActor private func drain(clipboard: Bool) async {
         while let request = pop(clipboard: clipboard) {
             guard allowed(request) else {
-                if request.action == .finder(.cut) { clipboardIntent.finish(request.cutTicket) }
-                if request.action == .finder(.paste) { clipboardIntent.finish(request.cutTicket) }
+                if request.action == .finder(.cut) || request.action == .finder(.paste) {
+                    finishCut(request.cutTicket)
+                }
                 if allowed(request, ignoreDeadline: true) { report("動作已逾時，請確認焦點後再試。") }
                 else if case .finder = request.action, let target = request.windowTarget,
                         !target.work.isCurrent || finderChanges.hasPending {
@@ -428,6 +429,16 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
         return false
     }
 
+    /// A cancelled V must release the original target digests as well as the
+    /// atomic ticket. A later X may already own a different ticket.
+    @MainActor private func finishCut(_ ticket: UInt64) {
+        clipboardIntent.finish(ticket)
+        guard armedCut?.cutTicket == ticket else { return }
+        cut.cancel()
+        armedCut = nil
+        copyOnlyTicket = nil
+    }
+
     @MainActor private func performFinder(_ action: FinderAction, request: Request) async {
         guard request.context.bundleID == "com.apple.finder" else { return }
         if action == .goToFolder {
@@ -437,11 +448,9 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
         }
         let pid = request.context.processID
         let pasteboard = finderPasteboard()
-        let now = ProcessInfo.processInfo.systemUptime
         cut.synchronize(epoch: request.generation)
         if let armedCut, !clipboardIntent.isCurrent(armedCut.cutTicket) || !isCurrent(armedCut, ignoreDeadline: true) {
-            cut.cancel()
-            self.armedCut = nil
+            finishCut(armedCut.cutTicket)
         }
         if action == .copy {
             cut.cancel(); armedCut = nil
@@ -454,8 +463,8 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
         if action == .paste {
             guard let armedCut, request.cutTicket == armedCut.cutTicket,
                   clipboardIntent.isCurrent(request.cutTicket),
-                  cut.validate(changeCount: expectedChange, finderPID: pid, now: now) else {
-                clipboardIntent.finish(request.cutTicket)
+                  cut.validate(changeCount: expectedChange, finderPID: pid, now: clock()) else {
+                finishCut(request.cutTicket)
                 report("原剪下未確認、已過期或剪貼簿已更新，未送出貼上。"); return
             }
         }
@@ -467,7 +476,7 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
         guard let (focus, selection) = sample, focus != .unknown, allowed(request),
               (action != .cut && action != .paste) || (clipboardIntent.isCurrent(request.cutTicket) &&
                                                         pasteboard.changeCount == expectedChange) else {
-            if action == .cut || action == .paste { clipboardIntent.finish(request.cutTicket) }
+            if action == .cut || action == .paste { finishCut(request.cutTicket) }
             report("Finder 焦點、選取或剪貼簿已改變，或逾時無法核對，已取消本次動作。")
             if request.windowTarget != nil { observeFinderNavigation() }
             return
@@ -530,19 +539,21 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
                     report("剪貼簿與 Finder 選取項目無法核對，僅複製。")
                     return
                 }
-                cut.arm(changeCount: changed, finderPID: pid, now: ProcessInfo.processInfo.systemUptime)
+                cut.arm(changeCount: changed, finderPID: pid, now: clock())
                 armedCut = dispatched
                 copyOnlyTicket = copiesFiles ? nil : request.cutTicket
-                report(copiesFiles ? "Finder 檔案已複製，等待移動貼上（5 分鐘內有效）。" : "已確認文字剪下後的剪貼簿更新。")
+                if !copiesFiles { report("已確認文字剪下後的剪貼簿更新。") }
+                else if request.source == nil { report("Finder 檔案已複製，移動資格最長 5 分鐘。") }
+                else { report("Finder 檔案已複製，移動資格最長 5 分鐘。使用遠端桌面時，鍵盤閒置滿 60 秒請重新剪下。") }
                 return
             }
             report("Finder 未確認有可移動的檔案，已清除剪下標記。")
         case .paste:
             guard let armedCut, armedCut.cutTicket == request.cutTicket,
                   isCurrent(armedCut, ignoreDeadline: true), clipboardIntent.isCurrent(request.cutTicket),
-                  cut.validate(changeCount: expectedChange, finderPID: pid, now: ProcessInfo.processInfo.systemUptime),
+                  cut.validate(changeCount: expectedChange, finderPID: pid, now: clock()),
                   pasteboard.changeCount == expectedChange else {
-                clipboardIntent.finish(request.cutTicket)
+                finishCut(request.cutTicket)
                 report("來源或剪貼簿已改變，已取消貼上。"); return
             }
             let sameSource = armedCut.source == request.source
@@ -550,15 +561,28 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
             guard !move || pasteboard.types?.contains(.fileURL) == true,
                   clipboardIntent.isCurrent(request.cutTicket), pasteboard.changeCount == expectedChange,
                   allowed(request) else {
-                clipboardIntent.finish(request.cutTicket)
+                finishCut(request.cutTicket)
                 report("檔案版本或焦點已改變，已取消貼上。"); return
             }
             if move {
                 guard let files = armedCut.fileDigests,
                       await matchesSelection(files, on: pasteboard, revision: expectedChange,
                                              request: request, deadline: request.deadline) else {
-                    clipboardIntent.finish(request.cutTicket)
+                    finishCut(request.cutTicket)
                     report("無法再次核對剪下檔案，已取消移動。")
+                    return
+                }
+                // A promised URL may have taken most of the request lifetime.
+                // A tab change need not have delivered an AX notification.
+                // Re-read the window, folder, focused element and selection
+                // against the original V target, without extending its deadline.
+                guard clipboardIntent.isCurrent(request.cutTicket), allowed(request),
+                      isCurrent(armedCut, ignoreDeadline: true),
+                      pasteboard.changeCount == expectedChange,
+                      await readFinderFocus(request, cutting: false)?.0 == focus else {
+                    finishCut(request.cutTicket)
+                    report("移動前無法確認原本的 Finder 目標，已取消貼上。")
+                    if request.windowTarget != nil { observeFinderNavigation() }
                     return
                 }
             }
@@ -568,19 +592,14 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
                 guard pasteboard.changeCount == expectedChange, self.isCurrent(request),
                       self.armedCut?.cutTicket == request.cutTicket,
                       self.isCurrent(armedCut, ignoreDeadline: true),
-                      self.cut.validate(changeCount: expectedChange, finderPID: pid,
-                                        now: ProcessInfo.processInfo.systemUptime) else { return false }
+                      self.cut.validate(changeCount: expectedChange, finderPID: pid, now: self.clock()) else { return false }
                 return sameSource ? self.clipboardIntent.consume(request.cutTicket) :
                     self.clipboardIntent.isCurrent(request.cutTicket)
             }
-            if sameSource && self.armedCut?.cutTicket == request.cutTicket {
-                cut.cancel()
-                self.armedCut = nil
-            }
+            if sameSource || !sent { finishCut(request.cutTicket) }
             if sent {
                 report(move ? "已送出 Finder 移動請求，請在 Finder 確認結果。" : "已送出 Finder 貼上請求。")
             } else {
-                clipboardIntent.finish(request.cutTicket)
                 report("貼上前狀態已改變，已取消。")
             }
         case .open:
