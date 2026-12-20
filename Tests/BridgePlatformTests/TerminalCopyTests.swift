@@ -41,8 +41,9 @@ private final class TerminalCopyClock: @unchecked Sendable {
     @Test(arguments: ["pause", "local", "permission", "context", "source"], [false, true])
     func revokedTerminalActionStaysSilent(change: String, expired: Bool) async throws {
         let reader = TerminalSelectionCounter(), clock = TerminalCopyClock()
-        var authorized = true, output: [Modifiers] = []
-        let dispatcher = ShortcutActionDispatcher(marker: 1, authorization: { _ in authorized }, clock: { clock.read() },
+        let authorization = SourceWorkGate()
+        var output: [Modifiers] = []
+        let dispatcher = ShortcutActionDispatcher(marker: 1, authorization: { _ in authorization.isCurrent }, clock: { clock.read() },
             terminalSelection: { _ in await reader.read() }, terminalKeyEmitter: { _, flags, _ in output.append(flags); return true })
         dispatcher.update(context: context, enabled: true)
         let origin = SourceWorkGate()
@@ -51,7 +52,7 @@ private final class TerminalCopyClock: @unchecked Sendable {
         switch change {
         case "pause": dispatcher.cancelPending(disable: true)
         case "local": dispatcher.cancelLocalPending()
-        case "permission": authorized = false
+        case "permission": authorization.invalidate()
         case "context": dispatcher.update(context: .init(processID: 456, mode: .terminal), enabled: true)
         default: origin.invalidate()
         }

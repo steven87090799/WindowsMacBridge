@@ -1,5 +1,6 @@
 import Testing
-import HIDLifecycle
+import Foundation
+@testable import HIDLifecycle
 
 struct HeldSafetyTimerTests {
     @Test func cachedPhysicalStateRequiresTwoNewerNeutralReadings() {
@@ -30,5 +31,40 @@ struct HeldSafetyTimerTests {
         #expect(timer.deadline == 102)
         timer.cancel()
         #expect(timer.deadline == nil)
+    }
+
+    @Test func shortenedTimerIgnoresOldDeliveryAndCanRearmFromItsCallback() throws {
+        let owner = HeldSafetyTimer()
+        defer { owner.cancel() }
+        var calls: [String] = []
+        owner.schedule(after: 10, now: 0) { calls.append("old") }
+        let old = try #require(owner.timer)
+        owner.schedule(after: 1, now: 1) { [weak owner] in
+            calls.append("current")
+            #expect(owner?.deadline == nil)
+            owner?.schedule(after: 2, now: 2) { calls.append("rearmed") }
+        }
+        let current = try #require(owner.timer)
+        #expect(!old.isValid && current !== old)
+        old.fire()
+        #expect(calls.isEmpty && owner.deadline == 2)
+        current.fire()
+        #expect(calls == ["current"] && owner.deadline == 4)
+        let rearmed = try #require(owner.timer)
+        current.fire()
+        #expect(owner.timer === rearmed)
+        rearmed.fire()
+        #expect(calls == ["current", "rearmed"] && owner.deadline == nil && owner.timer == nil)
+    }
+
+    @Test func outstandingTimerCannotKeepTheCaptureOwnerAlive() throws {
+        var owner: HeldSafetyTimer? = HeldSafetyTimer()
+        var calls = 0
+        owner?.schedule(after: 1) { calls += 1 }
+        let outstanding = try #require(owner?.timer)
+        owner = nil
+        #expect(!outstanding.isValid)
+        outstanding.fire()
+        #expect(calls == 0)
     }
 }
