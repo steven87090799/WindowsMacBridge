@@ -92,20 +92,74 @@ public struct EngineStatus: Equatable, Sendable {
     public init() {}
 }
 
-/// Cross-thread mailbox. The input callback only uses try(), never waits for the UI lock.
-/// The run-loop maintenance tick may wait briefly so a coalesced wake cannot lose a configuration update.
-private final class EngineMailbox: @unchecked Sendable {
-    let lock = NSLock()
-    var configuration = EngineConfiguration()
-    var revision: UInt64 = 0
-    var status = EngineStatus()
-    var stopping = false
-    var drainedRevision: UInt64?
-    var finished = false
-    var runLoop: CFRunLoop?
-    var maintenanceSource: CFRunLoopSource?
+/// All mutable fields are protected by lock. A reader already holding the
+/// current publication only checks its atomic gate, never the UI/status lock.
+final class EngineMailbox: @unchecked Sendable {
+    enum Read {
+        case current
+        case changed(EngineConfiguration, UInt64, SourceWorkGate)
+        case retry
+        case stopped
+    }
+
+    fileprivate let lock: NSLock
+    fileprivate private(set) var configuration = EngineConfiguration()
+    fileprivate private(set) var revision: UInt64 = 0
+    private var publication = SourceWorkGate()
+    fileprivate var status = EngineStatus()
+    fileprivate private(set) var stopping = false
+    fileprivate var drainedRevision: UInt64?
+    fileprivate var finished = false
+    fileprivate var runLoop: CFRunLoop?
+    fileprivate var maintenanceSource: CFRunLoopSource?
     /// A lifecycle/host request: re-read permissions now, not on the key-edge budget.
-    var authorizationCheckRequested = true
+    fileprivate var authorizationCheckRequested = true
+
+    init(lock: NSLock = NSLock()) { self.lock = lock }
+
+    func read(after applied: SourceWorkGate?, waitingForMailbox: Bool) -> Read {
+        // A host snapshot, wake or identical settings update cannot invalidate
+        // a shortcut. A coalesced maintenance wake always takes the lock.
+        if !waitingForMailbox, applied?.isCurrentWithoutWaiting == true { return .current }
+        if waitingForMailbox { lock.lock() }
+        else if !lock.try() { return .retry }
+        defer { lock.unlock() }
+        if stopping { return .stopped }
+        if applied === publication { return .current }
+        return .changed(configuration, revision, publication)
+    }
+
+    func stop() {
+        lock.lock(); defer { lock.unlock() }
+        stopping = true
+        publication.invalidate()
+    }
+
+    func publish(_ next: EngineConfiguration) -> (previous: EngineConfiguration, cancel: Bool)? {
+        lock.lock(); defer { lock.unlock() }
+        let previous = configuration
+        guard !stopping, previous != next else { return nil }
+        // Revoke the old snapshot before replacing the policy. Callbacks that
+        // race this write must defer to maintenance, never use stale settings.
+        publication.invalidate()
+        let cancel = previous.context != next.context || previous.enabled != next.enabled ||
+            previous.generation != next.generation ||
+            previous.sessionActive != next.sessionActive || previous.keyboardScope != next.keyboardScope ||
+            previous.finderEnabled != next.finderEnabled || previous.layoutSupported != next.layoutSupported ||
+            previous.finderPermanentDeleteEnabled != next.finderPermanentDeleteEnabled ||
+            previous.textNavigationEnabled != next.textNavigationEnabled ||
+            previous.altF4Enabled != next.altF4Enabled ||
+            previous.windowsKeyModifier != next.windowsKeyModifier ||
+            previous.winRunEnabled != next.winRunEnabled ||
+            previous.winSettingsEnabled != next.winSettingsEnabled ||
+            previous.winTaskViewEnabled != next.winTaskViewEnabled ||
+            previous.restartToken != next.restartToken || previous.physicalBackend != next.physicalBackend
+        configuration = next
+        revision &+= 1
+        publication = SourceWorkGate()
+        if cancel || previous.runtimePolicy != next.runtimePolicy { authorizationCheckRequested = true }
+        return (previous, cancel)
+    }
 }
 
 /// @unchecked Sendable is confined here: mutable event state belongs exclusively to run().
@@ -210,7 +264,8 @@ public final class InputEngine: @unchecked Sendable {
     // Physical fallback + 16 incoming-source ledgers and their app-switch modifiers.
     private var releases = [(UInt16, Modifiers, Int32)?](repeating: nil, count: 17 * 128 + 17)
     private var releaseCount = 0
-    private var policyReadable = true
+    private var appliedPublication: SourceWorkGate?
+    private var policyReadable: Bool { appliedPublication?.isCurrentWithoutWaiting == true }
     private var actionAuthority = SourceWorkGate()
 
     public init() {
@@ -259,24 +314,7 @@ public final class InputEngine: @unchecked Sendable {
         }
     }
     public func update(_ configuration: EngineConfiguration) {
-        mailbox.lock.lock()
-        let previous = mailbox.configuration
-        guard previous != configuration else { mailbox.lock.unlock(); return }
-        let cancel = previous.context != configuration.context || previous.enabled != configuration.enabled ||
-            previous.generation != configuration.generation ||
-            previous.sessionActive != configuration.sessionActive || previous.keyboardScope != configuration.keyboardScope ||
-            previous.finderEnabled != configuration.finderEnabled || previous.layoutSupported != configuration.layoutSupported ||
-            previous.finderPermanentDeleteEnabled != configuration.finderPermanentDeleteEnabled ||
-            previous.textNavigationEnabled != configuration.textNavigationEnabled ||
-            previous.altF4Enabled != configuration.altF4Enabled ||
-            previous.windowsKeyModifier != configuration.windowsKeyModifier ||
-            previous.winRunEnabled != configuration.winRunEnabled ||
-            previous.winSettingsEnabled != configuration.winSettingsEnabled ||
-            previous.winTaskViewEnabled != configuration.winTaskViewEnabled ||
-            previous.restartToken != configuration.restartToken || previous.physicalBackend != configuration.physicalBackend
-        mailbox.configuration = configuration; mailbox.revision &+= 1
-        if cancel || previous.runtimePolicy != configuration.runtimePolicy { mailbox.authorizationCheckRequested = true }
-        mailbox.lock.unlock()
+        guard let (previous, cancel) = mailbox.publish(configuration) else { return }
         if cancel { actions.cancelPending() }
         else if previous.deviceInputs != configuration.deviceInputs ||
             previous.acceptsDestinationHID != configuration.acceptsDestinationHID { actions.cancelLocalPending() }
@@ -295,10 +333,8 @@ public final class InputEngine: @unchecked Sendable {
         requested || !keyEdgeOnly || now - last >= keyEdgeAuthorizationInterval
     }
     public func stop() {
+        mailbox.stop()
         actions.cancelPending(disable: true)
-        mailbox.lock.lock()
-        mailbox.stopping = true
-        mailbox.lock.unlock()
         wake()
     }
 
@@ -352,16 +388,15 @@ public final class InputEngine: @unchecked Sendable {
     }
 
     private func readConfiguration(waitingForMailbox: Bool) {
-        if waitingForMailbox { mailbox.lock.lock() }
-        else if !mailbox.lock.try() {
-            policyReadable = false
-            requestInputTick(); return
+        let next: EngineConfiguration
+        switch mailbox.read(after: appliedPublication, waitingForMailbox: waitingForMailbox) {
+        case .current, .stopped: return
+        case .retry: requestInputTick(); return
+        case .changed(let value, let version, let publication):
+            next = value
+            revision = version
+            appliedPublication = publication
         }
-        policyReadable = true
-        guard revision != mailbox.revision else { mailbox.lock.unlock(); return }
-        let next = mailbox.configuration
-        revision = mailbox.revision
-        mailbox.lock.unlock()
 
         let deviceChanged = configuration.deviceInputs != next.deviceInputs ||
             configuration.acceptsDestinationHID != next.acceptsDestinationHID
@@ -797,7 +832,7 @@ public final class InputEngine: @unchecked Sendable {
             if type == .leftMouseDown, configuration.finderEnabled, configuration.context.bundleID == "com.apple.finder" {
                 actions.observeFinderNavigation()
             }
-            let active = configuration.enabled && configuration.hostAllowsTranslation && status.fault == nil &&
+            let active = policyReadable && configuration.enabled && configuration.hostAllowsTranslation && status.fault == nil &&
                 !status.emergencyPaused && !processor.manualPassThrough
             if active, type == .leftMouseDown, recipient > 0, recipient != configuration.context.processID {
                 requestRecipient(recipient, keyboard: false)

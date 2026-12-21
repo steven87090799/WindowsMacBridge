@@ -1,8 +1,72 @@
+import Foundation
 import Testing
 import BridgeCore
 @testable import BridgePlatform
 
 struct EngineWakePolicyTests {
+    @Test func unrelatedHostLockDoesNotDropTheFirstPhotosCopy() {
+        let lock = NSLock()
+        let mailbox = EngineMailbox(lock: lock)
+        var photos = EngineConfiguration()
+        photos.context = .init(processID: 42, bundleID: "com.apple.Photos", mode: .macOS)
+        photos.enabled = true
+        photos.layoutSupported = true
+        _ = mailbox.publish(photos)
+        guard case .changed(let initial, let revision, let gate) =
+                mailbox.read(after: nil, waitingForMailbox: true) else {
+            Issue.record("Missing initial policy"); return
+        }
+        #expect(revision == 1)
+        #expect(mailbox.publish(photos) == nil)
+        var processor = KeyboardEventProcessor()
+        processor.configure(context: initial.context, enabled: initial.enabled, layoutSupported: initial.layoutSupported)
+        processor.reconcileNeutralHardware()
+        _ = processor.process(.init(.flagsChanged, keyCode: 59, modifiers: .control,
+                                    modifierSide: .leftControl, modifierDown: true))
+        // Force the exact overlap with a host status read; no CGEvent or App.
+        lock.lock()
+        let read = mailbox.read(after: gate, waitingForMailbox: false)
+        lock.unlock()
+        guard case .current = read else { Issue.record("Unchanged policy was lost"); return }
+        var key = KeyboardEvent(.down, keyCode: 8, modifiers: .control)
+        key.allowsTranslation = gate.isCurrent
+        #expect(processor.process(key) == .rewrite(keyCode: 8, modifiers: .command, ruleID: "windows.copy"))
+        key.phase = .up
+        #expect(processor.process(key) == .rewrite(keyCode: 8, modifiers: .command, ruleID: "windows.copy"))
+        #expect(processor.activePressCount == 0)
+    }
+
+    @Test func aRealPublicationRevokesTheCacheAndMaintenanceReadsTheNewestPolicy() {
+        let lock = NSLock()
+        let mailbox = EngineMailbox(lock: lock)
+        var value = EngineConfiguration()
+        value.enabled = true
+        _ = mailbox.publish(value)
+        guard case .changed(_, let version, let original) = mailbox.read(after: nil, waitingForMailbox: true)
+        else { Issue.record("Missing initial policy"); return }
+        value.enabled = false
+        let change = mailbox.publish(value)
+        #expect(change?.cancel == true)
+        #expect(!original.isCurrent)
+        lock.lock()
+        let busy = mailbox.read(after: original, waitingForMailbox: false)
+        lock.unlock()
+        guard case .retry = busy else { Issue.record("A revoked policy must not be used"); return }
+        value.sessionActive = false
+        _ = mailbox.publish(value)
+        guard case .changed(let latest, let revision, let updated) =
+                mailbox.read(after: original, waitingForMailbox: true) else {
+            Issue.record("Lost coalesced publication"); return
+        }
+        #expect(revision == version + 2 && latest == value && updated.isCurrent)
+        mailbox.stop()
+        #expect(!updated.isCurrent)
+        value.enabled = true
+        #expect(mailbox.publish(value) == nil)
+        guard case .stopped = mailbox.read(after: updated, waitingForMailbox: false)
+        else { Issue.record("Stop must not leave a valid lookup"); return }
+    }
+
     @Test func counterOnlyChangesDoNotWakeTheHostOnEveryKeystroke() {
         var previous = EngineStatus(); previous.tapActive = true; previous.awaitingNeutral = false
         var next = previous; next.processed = 10; next.translated = 3; next.maxMicroseconds = 12
