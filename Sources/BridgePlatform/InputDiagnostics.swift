@@ -1,8 +1,31 @@
 import Foundation
+import BridgeCore
 
 /// Input-thread confined. Allocate only after the first record in an explicitly
 /// enabled session; expiry releases both records and ring storage.
 struct InputDiagnostics {
+    /// Only for the existing opt-in shortcut sample. Never interpolate a
+    /// producer identity, application path, window, selection or typed text.
+    static func shortcutRoute(origin: InputSourceClass, routing: InputRoutingSnapshot,
+                              destination: ApplicationContext?, policyCurrent: Bool?) -> String {
+        let source: String
+        switch origin {
+        case .remote(let index):
+            if routing.producers.indices.contains(index) {
+                let producer = routing.producers[index]
+                source = "\(producer.transport.rawValue)/\(producer.confidence.rawValue)/\(producer.semantics.rawValue)"
+            } else { source = "unknown" }
+        case .physicalFallback: source = "physicalFallback"
+        case .universalControl: source = "universalControl"
+        case .virtualPassThrough: source = "virtualPassThrough"
+        case .bridgeOutput: source = "bridgeOutput"
+        case .unknown: source = "unknown"
+        }
+        let policy = policyCurrent.map { $0 ? "current" : "pending" } ?? "unchecked"
+        let mode = destination.map { $0.mode.rawValue + ($0.clipboardOnly ? "/clipboardOnly" : "") } ?? "unresolved"
+        return "route=\(source) mode=\(mode) policy=\(policy)"
+    }
+
     static let limit = 128
     private var records: [DiagnosticRecord?] = []
     private var next = 0

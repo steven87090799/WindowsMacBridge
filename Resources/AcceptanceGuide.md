@@ -14,6 +14,10 @@ DMG 拖入 Applications → 一般模式 → 權限頁逐項核准輔助功能�
 
 ## 1. 快捷鍵與持鍵
 
+在可丟棄的測試環境，先比較原生和橋接的穩定連發。按住 Ctrl+Z 再加 Shift，不應因舊 Z 連發改成重做。Finder 僅用隔離資料夾和無同名的測試檔，先以普通複製建立對照，按住 Ctrl+V 再加 Option，原檔不可因此搬走。出現衝突就取消。放開新增修飾鍵時，舊連發不能復活。全部放開再按一次應正常。另驗 Ctrl+左右鍵途中加 Shift 可延伸選取。
+
+在 Photos 先用匿名圖庫與原生 ⌘C 對照，分縮圖、單張、編輯及文字欄判斷支援度。剛切入、忙碌和連續複製後，分開核對當次 C 的改寫、測試剪貼簿更新和實際貼出哪一張。開啟及關閉短期診斷各做一輪，避免把量測造成的差異當作改善。
+
 所有測試統一 Option＝Win、Command＝Alt；新安裝、舊版 Command 設定遷移、規則預覽、一般模式與 HID 分別核對。測 Option+E／L 以及已啟用的 Option+R／I／Tab；Command+E／R／I／L 不得誤用為 Win 動作，Command+Shift+S 不得觸發 Windows 框選截圖，Ctrl+Shift+S 仍是另存新檔。Command+Tab／F4 與 Command+左右鍵各測按住、重複與先放修飾鍵，避免殘留 Command。
 
 Terminal 與 IDE 也測 Ctrl+S／Z／Y／F／T／W、Ctrl+Arrow、Home／End、Alt+Tab／Alt+F4 與截圖。Terminal 另在可丟棄的 shell 工作階段確認 Ctrl+D 仍可送出 EOF，不會分割窗格。各 App 是否提供對應命令另行記錄，不以送出 Command 快捷鍵當作功能成功。兩套輸入後端都須驗收。

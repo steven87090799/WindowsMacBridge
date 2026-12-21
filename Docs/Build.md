@@ -5,7 +5,7 @@
 ## 準備環境
 
 - 使用 Apple Silicon Mac 的原生終端機。`uname -m` 應顯示 `arm64`。
-- 準備 Git、Python 3，以及含 macOS SDK 的 Xcode 或相容的 Command Line Tools。現行 CI 使用 Xcode 26.3（Swift 6.2.3）及 Xcode 27（Swift 6.4）。請依 [Apple 的工具鏈需求](https://developer.apple.com/xcode/system-requirements/) 選擇可在建置機上安裝的版本。
+- 準備 Git、Python 3，以及含 macOS SDK 的 Xcode 或相容的 Command Line Tools。現行 CI 使用 Xcode 26.3 及 Xcode 27，Swift 的實際修訂版請查看該次工作記錄的 `swift --version`。請依 [Apple 的工具鏈需求](https://developer.apple.com/xcode/system-requirements/) 選擇可在建置機上安裝的版本。
 - 第一次建置需連線下載固定版本的 Karabiner VirtualHID SDK。封裝完整安裝包時，還會下載固定版本的官方 Driver 回滾套件。腳本會驗證 SHA-256，建置時無需安裝 Driver 或授予輸入權限。
 
 如果有多套 Xcode，可在目前終端分頁用 `export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer` 指定已安裝的版本。以下指令可確認目前使用的工具和 SDK。

@@ -867,13 +867,17 @@ public final class InputEngine: @unchecked Sendable {
         let traceBefore = trace ? tracedState() : ""
         let traceRawFlags = trace ? event.flags.rawValue : 0
         var traceResult = "source-filter"
+        var tracePolicy: Bool?
         defer {
             if trace {
                 // Bounded, opt-in metadata only. No characters, clipboard reads,
                 // file I/O or claims of event-to-physical-device correlation.
+                let route = InputDiagnostics.shortcutRoute(origin: origin, routing: configuration.inputRouting,
+                    destination: tracePolicy == nil ? nil : (deliveryContext ?? configuration.context),
+                    policyCurrent: tracePolicy)
                 let detail = "key=\(key) type=\(type.rawValue) flags=\(flags.rawValue) rawFlags=0x\(String(traceRawFlags, radix: 16)) " +
                     "source=\(evidence.processID)/\(evidence.stateID) origin=\(origin) target=\(recipient) " +
-                    "uptimeNs=\(traceStart) enabled=\(configuration.enabled) before=\(traceBefore) " +
+                    "uptimeNs=\(traceStart) enabled=\(configuration.enabled) \(route) before=\(traceBefore) " +
                     "after=\(tracedState()) result=\(traceResult)"
                 appendDiagnostic(rule: "input-shortcut", application: (deliveryContext ?? configuration.context).bundleID,
                     microseconds: Double(DispatchTime.now().uptimeNanoseconds - traceStart) / 1000, detail: detail)
@@ -970,6 +974,7 @@ public final class InputEngine: @unchecked Sendable {
                                        modifierSide: side, modifierDown: down)
         normalized.timestamp = event.timestamp
         normalized.allowsTranslation = policyReadable
+        if trace { tracePolicy = normalized.allowsTranslation }
         let cutTicket = actions.currentCutTicket
         normalized.finderMovePending = cutTicket != 0
         if calibrationInbox.observe(processID: evidence.processID, key: key, phase: phase, flags: flags, repeatKey: normalized.isRepeat) {
@@ -1089,8 +1094,11 @@ public final class InputEngine: @unchecked Sendable {
             }
         }
         if physical && phase == .down && configuration.physicalBackend == .eventTap {
-            switch decision {
-            case .rewrite, .suppress:
+            // A submitted action owns the initial down even when its final
+            // decision is suppress. Discarded repeats and duplicate downs
+            // must not postpone a release check.
+            switch routed.decision {
+            case .rewrite, .action:
                 processor.trackPhysicalShortcut(key: key, now: ProcessInfo.processInfo.systemUptime)
             default: break
             }
