@@ -12,8 +12,23 @@ public struct KeyboardEventProcessor: Sendable {
         var releaseDrained = false
         var downFlags: Modifiers = []
         var timestamp: UInt64 = 0
+        var lastRepeatTimestamp: UInt64 = 0
         var physicalCheckAt: Double?
         var observedUp = false
+
+        /// A held V must never acquire Option and become Finder's Move, or
+        /// a held Z acquire Shift and turn Undo into Redo. Selection and
+        /// reversing the native switcher deliberately allow adding Shift.
+        func acceptsRepeatFlags(_ flags: Modifiers, rule: ShortcutRule) -> Bool {
+            if flags == downFlags { return true }
+            guard !downFlags.contains(.shift), flags == downFlags.union(.shift) else { return false }
+            if rule.id == "windows.nativeAppSwitch" { return true }
+            guard rule.isTextNavigation else { return false }
+            switch rule.input.keyCode {
+            case 115, 119, 123...126: return true
+            default: return false
+            }
+        }
     }
     private var presses = [Press?](repeating: nil, count: 128)
     private var expiredPresses: (low: UInt64, high: UInt64) = (0, 0)
@@ -249,16 +264,34 @@ public struct KeyboardEventProcessor: Sendable {
         // 128 empty press slots on every edge and independent-source key down.
         guard pressCount > 0 else { return }
         for i in presses.indices {
-            if let rule = presses[i]?.rule, !value.isSuperset(of: rule.input.modifiers) {
+            if let held = presses[i], let rule = held.rule, !held.repeatSuppressed,
+               !held.acceptsRepeatFlags(value, rule: rule) {
                 presses[i]?.repeatSuppressed = true
             }
         }
+    }
+
+    /// Inspect stale edges before source-local flag reconciliation so a
+    /// delayed event cannot change the modifiers of a newer press. An up
+    /// only needs to follow its original down, even if a repeat arrived early.
+    func isStaleOwnedEdge(_ event: KeyboardEvent) -> Bool {
+        guard event.phase != .flagsChanged, event.keyCode < 128 else { return false }
+        let index = Int(event.keyCode)
+        if event.phase == .up || event.isRepeat {
+            let word = index < 64 ? expiredPresses.low : expiredPresses.high
+            if word & (UInt64(1) << (index % 64)) != 0 { return true }
+        }
+        guard event.timestamp != 0, let held = presses[index],
+              held.rule != nil || held.suppress else { return false }
+        if event.phase == .up { return event.timestamp < held.timestamp }
+        return event.timestamp <= max(held.timestamp, held.lastRepeatTimestamp)
     }
 
     /// A transport whose flags describe its own state, including its modifier edges.
     public mutating func processIndependentSource(_ event: KeyboardEvent,
         retire: (UInt16, Modifiers, Int32) -> Void = { _,_,_ in }) -> EventDecision {
         guard !event.isOwnEvent, event.keyCode != Self.powerKey else { return .passThrough }
+        if isStaleOwnedEdge(event) { return .suppress }
         // Observe a real side before filling missing groups from aggregate flags;
         // otherwise a first Right Option down fabricates an extra Left Option.
         if event.phase != .flagsChanged { reconcileIndependentSourceFlags(event.modifiers) }
@@ -287,16 +320,13 @@ public struct KeyboardEventProcessor: Sendable {
         }
         guard event.keyCode < 128 else { return .passThrough }
         let index = Int(event.keyCode)
-        let expiredBit = UInt64(1) << (index % 64)
-        if (index < 64 ? expiredPresses.low : expiredPresses.high) & expiredBit != 0 {
-            if event.isRepeat && event.phase == .down { return .suppress }
-            if index < 64 { expiredPresses.low &= ~expiredBit }
-            else { expiredPresses.high &= ~expiredBit }
-            if event.phase == .up { return .suppress }
-        }
+        if isStaleOwnedEdge(event) { return .suppress }
 
         if let old = presses[index] {
             if event.timestamp != 0, event.timestamp < old.timestamp { return .suppress }
+            if event.phase == .down, event.isRepeat, event.timestamp != 0, old.rule != nil || old.suppress {
+                presses[index]?.lastRepeatTimestamp = event.timestamp
+            }
             if event.phase == .down && !event.isRepeat {
                 // Re-delivery of the same event is not an autorepeat. A later
                 // OS down or an intervening trigger edge starts a new press.
@@ -330,8 +360,9 @@ public struct KeyboardEventProcessor: Sendable {
             }
             // A repeat is stopped during pause/recovery. Release still pairs with its down.
             if event.phase == .down {
-                // Event flags also catch a missing flagsChanged release.
-                if !event.modifiers.isSuperset(of: rule.input.modifiers) {
+                // A missed flagsChanged edge or a newly denied policy must
+                // also end repeats until a genuinely new down.
+                if !event.allowsTranslation || !press.acceptsRepeatFlags(event.modifiers, rule: rule) {
                     presses[index]?.repeatSuppressed = true
                     return .suppress
                 }
@@ -342,6 +373,11 @@ public struct KeyboardEventProcessor: Sendable {
         }
         guard event.phase == .down else { return .passThrough }
         if event.isRepeat { return .passThrough }
+        // Only a fresh down can take ownership after an expired pair. A
+        // delayed up followed by another delayed repeat is still stale.
+        let expiredBit = UInt64(1) << (index % 64)
+        if index < 64 { expiredPresses.low &= ~expiredBit }
+        else { expiredPresses.high &= ~expiredBit }
         defer {
             presses[index]?.timestamp = event.timestamp
             presses[index]?.downFlags = event.modifiers

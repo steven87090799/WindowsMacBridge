@@ -199,6 +199,11 @@ public struct RemoteSourceRouter: Sendable {
                 slots[index]!.revokeWork()
             }
         }
+        if slots[index]!.processor.isStaleOwnedEdge(original) {
+            // A retransmission is not fresh activity. It cannot extend a
+            // shortcut, flip source-local flags or release the switcher.
+            return .init(.suppress, validity: .init(producer: producer, frame: slots[index]!.frame))
+        }
         var event = original
         let independentFlags = producer.independentFlags || universalControl
         slots[index]!.lastEventAt = now

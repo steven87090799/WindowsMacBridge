@@ -12,6 +12,93 @@ struct InputEdgeRecoveryTests {
         return p
     }
 
+    @Test(arguments: [true, false])
+    func extraModifiersCannotTurnAPasteIntoMoveOrUndoIntoRedo(sendEdges: Bool) {
+        for (key, extra, side, modifierKey, rule): (UInt16, Modifiers, ModifierSide, UInt16, String) in [
+            (9, .option, .leftOption, 58, "windows.paste"),
+            (6, .shift, .rightShift, 60, "windows.undo")
+        ] {
+            var p = KeyboardEventProcessor()
+            let bundle = key == 9 ? "com.apple.finder" : "com.apple.TextEdit"
+            p.configure(context: .init(processID: 42, bundleID: bundle, mode: .macOS),
+                        enabled: true, layoutSupported: true, finderEnabled: true)
+            p.reconcileNeutralHardware()
+            _ = p.process(.init(.flagsChanged, keyCode: 59, modifiers: .control,
+                                modifierSide: .leftControl, modifierDown: true))
+            var down = KeyboardEvent(.down, keyCode: key, modifiers: .control)
+            down.finderMovePending = false
+            let normal = EventDecision.rewrite(keyCode: key, modifiers: .command, ruleID: rule)
+            #expect(p.process(down) == normal)
+            let altered = Modifiers.control.union(extra)
+            if sendEdges {
+                _ = p.process(.init(.flagsChanged, keyCode: modifierKey, modifiers: altered,
+                                    modifierSide: side, modifierDown: true))
+            }
+            #expect(p.process(.init(.down, keyCode: key, modifiers: altered, isRepeat: true)) == .suppress)
+            if sendEdges {
+                _ = p.process(.init(.flagsChanged, keyCode: modifierKey, modifiers: .control,
+                                    modifierSide: side, modifierDown: false))
+            }
+            #expect(p.process(.init(.down, keyCode: key, modifiers: .control, isRepeat: true)) == .suppress)
+            #expect(p.process(.init(.up, keyCode: key, modifiers: .control)) == normal)
+            #expect(p.process(down) == normal)
+            #expect(p.process(.init(.up, keyCode: key, modifiers: .control)) == normal)
+            #expect(p.activePressCount == 0)
+        }
+    }
+
+    @Test func staleRepeatsDoNotExtendOrReviveATranslatedPress() {
+        var p = localProcessor()
+        var copy = KeyboardEvent(.down, keyCode: 8, modifiers: .control)
+        copy.timestamp = 10
+        let expected = EventDecision.rewrite(keyCode: 8, modifiers: .command, ruleID: "windows.copy")
+        #expect(p.process(copy) == expected)
+        copy.isRepeat = true
+        #expect(p.process(copy) == .suppress)
+        copy.timestamp = 30
+        #expect(p.process(copy) == expected)
+        #expect(p.process(copy) == .suppress)
+        copy.timestamp = 20
+        #expect(p.process(copy) == .suppress)
+        copy.timestamp = 31
+        #expect(p.process(copy) == expected)
+        copy.timestamp = 32
+        copy.allowsTranslation = false
+        #expect(p.process(copy) == .suppress)
+        copy.timestamp = 33
+        copy.allowsTranslation = true
+        #expect(p.process(copy) == .suppress)
+        copy.phase = .up
+        copy.isRepeat = false
+        #expect(p.process(copy) == expected)
+        #expect(p.activePressCount == 0)
+    }
+
+    @Test func addingShiftStillExtendsWordSelectionAndReversesTheSwitcher() {
+        var p = localProcessor()
+        let initial = p.process(.init(.down, keyCode: 123, modifiers: .control))
+        #expect(initial == .rewrite(keyCode: 123, modifiers: .option, ruleID: "karabiner.32"))
+        _ = p.process(.init(.flagsChanged, keyCode: 56, modifiers: [.control, .shift],
+                            modifierSide: .leftShift, modifierDown: true))
+        #expect(p.process(.init(.down, keyCode: 123, modifiers: [.control, .shift], isRepeat: true))
+            == .rewrite(keyCode: 123, modifiers: [.option, .shift], ruleID: "karabiner.32"))
+        _ = p.process(.init(.flagsChanged, keyCode: 56, modifiers: .control,
+                            modifierSide: .leftShift, modifierDown: false))
+        #expect(p.process(.init(.down, keyCode: 123, modifiers: .control, isRepeat: true)) == initial)
+        #expect(p.process(.init(.up, keyCode: 123, modifiers: .control)) == initial)
+
+        p.configure(context: .init(processID: 123, bundleID: "test", mode: .macOS),
+                    enabled: true, layoutSupported: true, nativeAppSwitchEnabled: true)
+        p.reconcileNeutralHardware()
+        _ = p.process(.init(.flagsChanged, keyCode: 55, modifiers: .command,
+                            modifierSide: .leftCommand, modifierDown: true))
+        _ = p.process(.init(.down, keyCode: 48, modifiers: .command))
+        #expect(p.process(.init(.down, keyCode: 48, modifiers: [.command, .shift], isRepeat: true))
+            == .rewrite(keyCode: 48, modifiers: [.command, .shift], ruleID: "windows.nativeAppSwitch"))
+        _ = p.process(.init(.up, keyCode: 48, modifiers: .command))
+        #expect(p.activePressCount == 0)
+    }
+
     @Test func lostPowerUpCannotOccupyAPressOrInvalidateTheNextShortcut() {
         var p = localProcessor()
         for phase: KeyPhase in [.down, .flagsChanged, .down] {

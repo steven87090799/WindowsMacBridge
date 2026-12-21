@@ -184,6 +184,31 @@ struct RemoteSemanticRegressionTests {
         #expect(host.work.isCurrent && v.validity?.isCurrent == true && peer.validity?.isCurrent == true)
     }
 
+    @Test func staleGoogleEdgesCannotChangeANewerChordsFlagsOrExpiry() {
+        var r = router()
+        var event = KeyboardEvent(.down, keyCode: 9, modifiers: .control)
+        event.timestamp = 100
+        let down = r.process(event, evidence: evidence, now: 1)
+        #expect(down.decision == .rewrite(keyCode: 9, modifiers: .command, ruleID: "windows.paste"))
+        event.isRepeat = true
+        event.timestamp = 120
+        #expect(r.process(event, evidence: evidence, now: 2).decision == down.decision)
+        event.modifiers = [.control, .option]
+        #expect(r.process(event, evidence: evidence, now: 40).decision == .suppress)
+        event.phase = .up; event.isRepeat = false; event.modifiers = []; event.timestamp = 90
+        #expect(r.process(event, evidence: evidence, now: 41).decision == .suppress)
+        #expect(r.nextExpiry == 62)
+        #expect(r.pointerModifiers(for: evidence, now: 42) == .control)
+        event.phase = .down; event.isRepeat = true; event.modifiers = .control; event.timestamp = 130
+        #expect(r.process(event, evidence: evidence, now: 43).decision == down.decision)
+        event.modifiers = [.control, .option]; event.timestamp = 140
+        #expect(r.process(event, evidence: evidence, now: 44).decision == .suppress)
+        event.phase = .up; event.isRepeat = false; event.modifiers = []; event.timestamp = 150
+        #expect(r.process(event, evidence: evidence, now: 45).decision ==
+                .rewrite(keyCode: 9, modifiers: [], ruleID: "windows.paste"))
+        #expect(r.nextExpiry == nil)
+    }
+
     @Test func lateRemoteRepeatCannotRenewAnExpiredHeldPressBeforeTimerRuns() {
         var r = router()
         let down = r.process(.init(.down, keyCode: 8, modifiers: .control), evidence: evidence, now: 10)
@@ -320,7 +345,18 @@ struct RemoteSemanticRegressionTests {
         #expect(released == [8] && earlier.validity?.isCurrent == false)
         #expect(r.process(.init(.down, keyCode: 8, modifiers: .control, isRepeat: true),
                           evidence: evidence, now: 62).decision == .suppress)
-        #expect(r.process(.init(.up, keyCode: 8, modifiers: .control), evidence: evidence, now: 63).decision == .suppress)
+        #expect(r.nextExpiry == nil)
+        let paste = r.process(.init(.down, keyCode: 9, modifiers: .control), evidence: evidence, now: 62.5)
+        #expect(paste.decision == .rewrite(keyCode: 9, modifiers: .command, ruleID: "windows.paste"))
+        #expect(r.process(.init(.up, keyCode: 8), evidence: evidence, now: 63).decision == .suppress)
+        #expect(r.process(.init(.down, keyCode: 8, isRepeat: true),
+                          evidence: evidence, now: 63.1).decision == .suppress)
+        #expect(r.nextExpiry == 122.5)
+        #expect(r.pointerModifiers(for: evidence, now: 63.2) == .control)
+        #expect(r.process(.init(.down, keyCode: 9, modifiers: .control, isRepeat: true),
+                          evidence: evidence, now: 63.3).decision == paste.decision)
+        #expect(r.process(.init(.up, keyCode: 9, modifiers: .control),
+                          evidence: evidence, now: 63.4).decision == paste.decision)
         for phase: KeyPhase in [.down, .up] {
             #expect(r.process(.init(phase, keyCode: 8, modifiers: .control), evidence: evidence, now: 64).decision == copy)
         }
