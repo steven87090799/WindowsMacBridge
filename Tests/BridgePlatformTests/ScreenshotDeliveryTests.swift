@@ -138,18 +138,31 @@ private final class ThumbnailBarrier: @unchecked Sendable {
         key.flags = [.maskShift, .maskCommand]
         escape.flags = []
         #expect(manager.handleNativeShortcut(.keyDown, event: key, secureInput: false) == nil)
+        escape.timestamp = stamp + 1
         #expect(manager.handleNativeShortcut(.keyDown, event: escape, secureInput: false) != nil)
+        key.timestamp = stamp + 2
         #expect(manager.handleNativeShortcut(.keyUp, event: key, secureInput: false) == nil)
         await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
         #expect(driver.launches == 0 && !manager.status.isBusy && board.changeCount == version)
 
-        // An unrelated producer and autorepeat cannot cancel the next press.
+        // Redelivering the cancelled down cannot launch a replacement job.
+        key.timestamp = stamp
         #expect(manager.handleNativeShortcut(.keyDown, event: key, secureInput: false) == nil)
+        await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+        #expect(driver.launches == 0 && !manager.status.isBusy && board.changeCount == version)
+
+        // A fresh press has its own timestamp. Neither the previous Esc, a
+        // different producer nor an autorepeat can cancel this request.
+        key.timestamp = stamp + 3
+        #expect(manager.handleNativeShortcut(.keyDown, event: key, secureInput: false) == nil)
+        #expect(manager.handleNativeShortcut(.keyDown, event: escape, secureInput: false) != nil)
+        escape.timestamp = stamp + 4
         escape.setIntegerValueField(.eventSourceUnixProcessID, value: 42)
         #expect(manager.handleNativeShortcut(.keyDown, event: escape, secureInput: false) != nil)
         escape.setIntegerValueField(.eventSourceUnixProcessID, value: 0)
         escape.setIntegerValueField(.keyboardEventAutorepeat, value: 1)
         #expect(manager.handleNativeShortcut(.keyDown, event: escape, secureInput: false) != nil)
+        key.timestamp = stamp + 5
         #expect(manager.handleNativeShortcut(.keyUp, event: key, secureInput: false) == nil)
         await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
         #expect(driver.launches == 1 && manager.status.isBusy && board.changeCount == version)
