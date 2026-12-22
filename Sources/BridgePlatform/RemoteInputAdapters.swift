@@ -36,6 +36,10 @@ public struct RemoteAdapterDescriptor: Sendable {
     public var kind: ProducerKind = .remote
 }
 public enum RemoteAdapterCatalog {
+    private static let googleHosts = ["com.google.chromeremotedesktop.me2me-host",
+                                      "com.google.chrome_remote_desktop.remoting_me2me_host",
+                                      "com.google.chrome.remote_desktop.remote-assistance-host-v2"]
+
     public static func classify(_ p: RemoteProcessIdentity) -> RemoteAdapterDescriptor {
         if p.signatureValid && p.signingID == "com.apple.universalcontrol" && p.path.hasPrefix("/System/Library/") {
             return .init(confidence: .known, kind: .universalControl)
@@ -49,9 +53,6 @@ public enum RemoteAdapterCatalog {
         }
         // Chromium's mac input injector sets its OWN modifier flags on each CGEvent.
         // IDs and signing team were checked against the installed Google host, not Chrome.
-        let googleHosts = ["com.google.chromeremotedesktop.me2me-host",
-                           "com.google.chrome_remote_desktop.remoting_me2me_host",
-                           "com.google.chrome.remote_desktop.remote-assistance-host-v2"]
         if p.signatureValid && p.teamID == "EQHXZ8M8AV" && googleHosts.contains(p.signingID) {
             return .init(transport: .googleRemoteDesktop, confidence: .known, independentFlags: true)
         }
@@ -87,6 +88,14 @@ public enum RemoteAdapterCatalog {
     /// not localized text, so a plain case-insensitive match avoids ICU per path.
     static func discoveryCandidate(_ path: String) -> Bool {
         discoveryMarkers.contains { path.range(of: $0, options: .caseInsensitive) != nil }
+    }
+    /// A hint can schedule one extra background lookup, never authorize a key.
+    static func hasIncompleteHostIdentity(_ identity: RemoteProcessIdentity) -> Bool {
+        guard identity.pid > 0, identity.birth > 0, !identity.path.isEmpty else { return false }
+        let google = googleHosts.contains(identity.signingID)
+        guard !identity.signatureValid || identity.signingID.isEmpty ||
+            (google && identity.teamID.isEmpty) else { return false }
+        return google || discoveryCandidate(identity.path)
     }
 }
 public enum RemoteProcessResolver {
@@ -216,11 +225,18 @@ public struct RemoteSourceStatus: Equatable, Identifiable, Sendable {
 /// Single bounded metadata job. Workspace events and the existing lifecycle tick feed it;
 /// no per-key task, subprocess, AX query or process lookup enters the keyboard callback.
 @MainActor public final class RemoteSourceRegistry {
-    private struct Entry {
+    struct Entry {
         let identity: RemoteProcessIdentity
         let adapter: RemoteAdapterDescriptor
         var producer: RemoteProducer
         var observed = false
+        private(set) var evaluatedAfterInput = false
+
+        mutating func takeKeyboardRetry() -> Bool {
+            guard observed, !evaluatedAfterInput, adapter.confidence == .unknown else { return false }
+            evaluatedAfterInput = true
+            return RemoteAdapterCatalog.hasIncompleteHostIdentity(identity)
+        }
     }
     private var entries: [Entry] = []
     /// One kqueue exit source per tracked producer (bounded by `entries`).
@@ -292,6 +308,16 @@ public struct RemoteSourceStatus: Equatable, Identifiable, Sendable {
     public func maintain(_ observedPIDs: [Int32]) {
         maintain(observations: observedPIDs.map { .init(processID: $0, isKeyboard: true) })
     }
+
+    /// A key can arrive after discovery or pointer lookup starts. Once the PID is
+    /// registered, the next lookup skips it, so merge that evidence before publishing.
+    static func takeKeyboardEvidence(for pid: Int32, requested: Set<Int32>,
+                                     pending: inout [InputProducerInbox.Observation]) -> Bool {
+        guard let i = pending.firstIndex(where: { $0.processID == pid }) else { return requested.contains(pid) }
+        let observation = pending.remove(at: i)
+        return observation.isKeyboard || requested.contains(pid)
+    }
+
     public func maintain(observations: [InputProducerInbox.Observation]) {
         guard active else { return }
         var changed = false
@@ -309,11 +335,18 @@ public struct RemoteSourceStatus: Equatable, Identifiable, Sendable {
             } else if pending.count < 16 { pending.append(observation) }
         }
         if changed { publish() }
-        guard !resolving, !pending.isEmpty || discoveryRequested else { return }
+        guard !resolving else { return }
+        // Signing metadata can be unavailable while a host is starting. Give
+        // an actually observed candidate one targeted recheck per lifetime.
+        // Reserve the first slots for new producers, and never poll on key edges.
+        var keyboardRetries = [Int32]()
+        for i in entries.indices {
+            if pending.count + keyboardRetries.count >= 32 { break }
+            if entries[i].takeKeyboardRetry() { keyboardRetries.append(entries[i].identity.pid) }
+        }
+        guard !pending.isEmpty || discoveryRequested || !keyboardRetries.isEmpty else { return }
         let requested = pending; pending.removeAll(); let discover = discoveryRequested; discoveryRequested = false
-        // A transient signing lookup failure must not pin an unknown host
-        // for the lifetime of its PID. Recheck only on explicit discovery.
-        let retry = discover ? entries.filter { $0.adapter.confidence == .unknown }.map { $0.identity.pid } : []
+        let retry = keyboardRetries + (discover ? entries.filter { $0.adapter.confidence == .unknown }.map { $0.identity.pid } : [])
         let known = Set(entries.map { $0.identity.pid }).subtracting(retry)
         let jobEpoch = epoch; resolving = true
         Task { [weak self] in
@@ -328,7 +361,8 @@ public struct RemoteSourceStatus: Equatable, Identifiable, Sendable {
             guard self.active && self.epoch == jobEpoch else { self.maintain([]); return }
             let keyboardPIDs = Set(requested.filter(\.isKeyboard).map(\.processID))
             for identity in result where RemoteProcessResolver.birth(identity.pid) == identity.birth {
-                self.register(identity, observedKeyboard: keyboardPIDs.contains(identity.pid))
+                let observed = Self.takeKeyboardEvidence(for: identity.pid, requested: keyboardPIDs, pending: &self.pending)
+                self.register(identity, observedKeyboard: observed)
             }
             self.publish(); self.maintain([])
         }

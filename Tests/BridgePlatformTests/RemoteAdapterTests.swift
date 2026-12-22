@@ -5,6 +5,68 @@ import BridgeCore
 @testable import BridgePlatform
 
 struct RemoteAdapterTests {
+    @MainActor @Test func keyboardArrivingDuringDiscoveryIsNotLostOrAttributedToAnotherPID() {
+        var pending: [InputProducerInbox.Observation] = [
+            .init(processID: 42, isKeyboard: true), .init(processID: 43, isKeyboard: false),
+            .init(processID: 44, isKeyboard: true)
+        ]
+        let requested: Set<Int32> = [45]
+        #expect(RemoteSourceRegistry.takeKeyboardEvidence(for: 42, requested: requested, pending: &pending))
+        #expect(!RemoteSourceRegistry.takeKeyboardEvidence(for: 43, requested: requested, pending: &pending))
+        #expect(!RemoteSourceRegistry.takeKeyboardEvidence(for: 42, requested: requested, pending: &pending))
+        #expect(RemoteSourceRegistry.takeKeyboardEvidence(for: 45, requested: requested, pending: &pending))
+        #expect(pending == [.init(processID: 44, isKeyboard: true)])
+        #expect(RemoteSourceRegistry.takeKeyboardEvidence(for: 44, requested: [44], pending: &pending))
+        #expect(pending.isEmpty)
+    }
+
+    @MainActor @Test func incompleteHostGetsOneTargetedCheckAfterInputAndStillNeedsVerification() throws {
+        let unknown = RemoteProcessIdentity(pid: 31, birth: 10, path: "/fixture/remoting_me2me_host",
+                                            signingID: "", teamID: "", signatureValid: false)
+        let initial = RemoteAdapterCatalog.classify(unknown)
+        let producer = RemoteProducer(processID: 31, identity: "fixture", session: 10, revision: 1,
+            transport: initial.transport, confidence: initial.confidence, independentFlags: initial.independentFlags)
+        var entry = RemoteSourceRegistry.Entry(identity: unknown, adapter: initial, producer: producer)
+        let beforeInput = entry.takeKeyboardRetry()
+        #expect(!beforeInput)
+        entry.observed = true
+        let firstRetry = entry.takeKeyboardRetry()
+        #expect(firstRetry)
+        for _ in 0..<100 {
+            let repeatedRetry = entry.takeKeyboardRetry()
+            #expect(!repeatedRetry)
+        }
+        #expect(!entry.producer.allowsAutomaticWindowsRules && !entry.producer.hasVerifiedGoogleFlags)
+
+        var spoofed = unknown
+        spoofed.signatureValid = true
+        spoofed.signingID = "com.google.chromeremotedesktop.me2me-host"
+        spoofed.teamID = "OTHER"
+        #expect(!RemoteAdapterCatalog.hasIncompleteHostIdentity(spoofed))
+        #expect(RemoteAdapterCatalog.verifiedUpgrade(from: unknown, to: spoofed) == nil)
+        var unrelated = unknown
+        unrelated.path = "/fixture/not-a-host"
+        #expect(!RemoteAdapterCatalog.hasIncompleteHostIdentity(unrelated))
+
+        var verified = spoofed
+        verified.teamID = "EQHXZ8M8AV"
+        let upgraded = try #require(RemoteAdapterCatalog.verifiedUpgrade(from: unknown, to: verified))
+        let host = RemoteProducer(processID: 31, identity: "fixture", session: 10, revision: 2,
+            transport: upgraded.transport, confidence: upgraded.confidence, independentFlags: upgraded.independentFlags)
+        var router = RemoteSourceRouter(), config = SourceTranslationConfiguration()
+        config.enabled = true; config.layoutSupported = true
+        config.context = .init(processID: 101, mode: .macOS)
+        let evidence = InputOriginEvidence(processID: 31, stateID: 2)
+        router.update(.init(producers: [producer]), configuration: config)
+        #expect(router.process(.init(.down, keyCode: 8, modifiers: .control), evidence: evidence).decision == .passThrough)
+        producer.work.invalidate()
+        router.update(.init(producers: [host]), configuration: config)
+        #expect(router.translatedCount == 0)
+        #expect(router.process(.init(.down, keyCode: 9, modifiers: .control), evidence: evidence).decision ==
+            .rewrite(keyCode: 9, modifiers: .command, ruleID: "windows.paste"))
+        #expect(router.translatedCount == 1)
+    }
+
     @MainActor @Test func explicitViewerHandoffRevokesOnlyTheMatchingHostAndRetainsItsSettings() throws {
         let current = RemoteProducer(processID: 42, identity: "host", session: 9, revision: 1,
             transport: .googleRemoteDesktop, confidence: .known, semantics: .automatic, independentFlags: true)
