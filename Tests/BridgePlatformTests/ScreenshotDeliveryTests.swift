@@ -9,9 +9,11 @@ private final class DeliveryJob: ScreenshotCaptureJob, @unchecked Sendable {
 }
 @MainActor private final class DeliveryDriver: ScreenshotCaptureDriving {
     var url: URL?
+    private(set) var launches = 0
     var completion: (@Sendable (Int32, ScreenshotFailure?) -> Void)?
     func launch(to url: URL, kind: ScreenshotKind, processID: Int32,
                 completion: @escaping @Sendable (Int32, ScreenshotFailure?) -> Void) throws -> any ScreenshotCaptureJob {
+        launches += 1
         self.url = url; self.completion = completion; return DeliveryJob()
     }
 }
@@ -58,15 +60,25 @@ private final class ThumbnailBarrier: @unchecked Sendable {
         #expect(inbox.take().capture == nil)
     }
 
-    @Test(arguments: [0, 1, 2, 3])
-    func realListenerRoutesOnceThenChecksScreenAndBoardAtDelivery(change: Int) async throws {
+    enum DeliveryChange: CaseIterable, Sendable {
+        case unchanged, foreground, clipboard, focusBeforeDelivery, expired
+    }
+
+    @Test(arguments: DeliveryChange.allCases)
+    func realListenerRoutesOnceThenChecksScreenAndBoardAtDelivery(change: DeliveryChange) async throws {
         let board = NSPasteboard.withUniqueName(); defer { board.releaseGlobally() }
         let driver = DeliveryDriver()
+        // Exercise the real queue and listener, but do not charge unrelated
+        // MainActor tests to this request. Check both sides of the 600 ms limit.
+        let stamp = DispatchTime.now().uptimeNanoseconds
+        let delivery = stamp + (change == .expired ? 600_000_000 : 599_999_999)
         let manager = ScreenshotManager(driver: driver, clipboard: board, authorization: { true },
-                                        captureDirectory: FileManager.default.temporaryDirectory)
+                                        captureDirectory: FileManager.default.temporaryDirectory,
+                                        deliveryUptime: { delivery })
         defer { manager.stop() }
         var (policy, input) = configure(manager)
         let event = try #require(CGEvent(keyboardEventSource: nil, virtualKey: 21, keyDown: true))
+        event.timestamp = stamp
         event.setIntegerValueField(.eventSourceUnixProcessID, value: 0)
         event.setIntegerValueField(.eventSourceStateID, value: 1)
         event.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(Int32.max))
@@ -76,27 +88,29 @@ private final class ThumbnailBarrier: @unchecked Sendable {
         #expect(manager.handleNativeShortcut(.keyDown, event: event, secureInput: false) == nil)
         event.setIntegerValueField(.keyboardEventAutorepeat, value: 0)
         #expect(manager.handleNativeShortcut(.keyUp, event: event, secureInput: false) == nil)
-        if change == 3 { manager.focusChanged() }
+        if change == .focusBeforeDelivery { manager.focusChanged() }
         await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
-        if change == 3 {
-            #expect(driver.url == nil && manager.status.issue != nil)
+        if change == .focusBeforeDelivery || change == .expired {
+            #expect(driver.launches == 0 && driver.url == nil)
+            #expect(!manager.status.isBusy && manager.status.issue != nil)
             return
         }
+        #expect(driver.launches == 1)
         let url = try #require(driver.url); defer { try? FileManager.default.removeItem(at: url) }
         let bytes = try png()
         try bytes.write(to: url)
-        if change == 1 {
+        if change == .foreground {
             input.foreground = .init(processID: 88, bundleID: "fixture.second", mode: .macOS)
             manager.applyRuntimePolicy(policy.transition(input), windowsKey: .option, printScreen: .snipping, hardwareFlags: [])
-        } else if change == 2 { board.clearContents(); board.setString("new fixture", forType: .string) }
+        } else if change == .clipboard { board.clearContents(); board.setString("new fixture", forType: .string) }
         let before = board.changeCount
         driver.completion?(0, nil)
         driver.completion?(0, nil) // An ill-behaved driver must not replay the same completion.
         for _ in 0..<500 where manager.status.isBusy { try await Task.sleep(for: .milliseconds(2)) }
         #expect(!manager.status.isBusy && !FileManager.default.fileExists(atPath: url.path))
-        if change == 0 { #expect(board.data(forType: .init("public.png")) == bytes) }
+        if change == .unchanged { #expect(board.data(forType: .init("public.png")) == bytes) }
         else { #expect(board.changeCount == before && manager.status.issue != nil) }
-        if change == 2 { #expect(board.string(forType: .string) == "new fixture") }
+        if change == .clipboard { #expect(board.string(forType: .string) == "new fixture") }
     }
 
     @Test func stopBeforeSaveDoesNotPublishALateImage() async throws {
@@ -366,7 +380,9 @@ private final class ThumbnailBarrier: @unchecked Sendable {
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
         let driver = DeliveryDriver()
-        let manager = ScreenshotManager(driver: driver, clipboard: board, authorization: { true })
+        let stamp = DispatchTime.now().uptimeNanoseconds
+        let manager = ScreenshotManager(driver: driver, clipboard: board, authorization: { true },
+                                        deliveryUptime: { stamp })
         defer { manager.stop() }
         _ = configure(manager)
         let pid = ProcessInfo.processInfo.processIdentifier
@@ -375,6 +391,7 @@ private final class ThumbnailBarrier: @unchecked Sendable {
                                       transport: .generic, confidence: .known, kind: .universalControl)
         manager.applyInputRouting(.init(producers: [producer]))
         let event = try #require(CGEvent(keyboardEventSource: nil, virtualKey: 21, keyDown: true))
+        event.timestamp = stamp
         event.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(Int32.max))
         event.flags = [.maskShift, .maskCommand]
         #expect(manager.handleNativeShortcut(.keyDown, event: event, secureInput: false) == nil)

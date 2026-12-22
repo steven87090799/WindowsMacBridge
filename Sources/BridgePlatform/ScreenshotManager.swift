@@ -225,6 +225,7 @@ public struct ScreenshotStatus: Equatable, Sendable {
     private var permissionRequested = false
     private let captureDirectoryOverride: URL?
     private let authorization: @MainActor () -> Bool
+    private let deliveryUptime: @MainActor () -> UInt64
     private let clipboard: NSPasteboard
     private var jobTimer: DispatchSourceTimer?
     private var processing: Task<Result<ScreenshotProcessedOutput, ScreenshotFailure>, Never>?
@@ -249,12 +250,14 @@ public struct ScreenshotStatus: Equatable, Sendable {
                 captureTimeout: TimeInterval = 120, captureDirectory: URL? = nil,
                 textRecognizer: any ScreenshotTextRecognizing = IsolatedScreenshotTextRecognizer(),
                 textRecognitionEnabled: Bool = ProductFeatures.screenshotTextRecognition,
+                deliveryUptime: @escaping @MainActor () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
                 prepareThumbnail: @escaping @Sendable (Data) -> Data? = ScreenshotPreviewPreparation.thumbnail) {
         // Initialize the shared marker outside the native event callback.
         _ = EventRewriter.generatedEventMarker
         self.fileManager = fileManager
         self.driver = driver ?? NativeScreenshotCaptureDriver()
         self.clipboard = clipboard
+        self.deliveryUptime = deliveryUptime
         self.validatesNativeContext = authorization == nil
         self.captureDirectoryOverride = captureDirectory
         self.prepareImage = prepareImage
@@ -383,7 +386,7 @@ public struct ScreenshotStatus: Equatable, Sendable {
         }
         guard let request = batch.capture, enabled, captureAllowed else { return }
         guard request.epoch == policyEpoch, request.focus == focusRevision,
-              request.current(at: DispatchTime.now().uptimeNanoseconds),
+              request.current(at: deliveryUptime()),
               request.source?.validForAsyncWork != false else {
             setStatus(issue: "畫面或輸入來源已變更，或按鍵已過期。請重新截圖。", result: "已放棄過期截圖")
             return
