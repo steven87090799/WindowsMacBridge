@@ -30,7 +30,23 @@ public struct KeyboardEventProcessor: Sendable {
             }
         }
     }
+    /// At most one finished, dated shortcut per key in this input stream.
+    /// An ordinary keystroke never creates a record. A genuinely new down
+    /// supersedes it, including an undated or native Command press.
+    private struct FinishedShortcut: Sendable {
+        let down: UInt64
+        let up: UInt64
+        let flags: Modifiers
+
+        func matches(_ event: KeyboardEvent) -> Bool {
+            guard event.timestamp != 0 else { return false }
+            if event.phase == .up { return event.timestamp == up }
+            if event.isRepeat { return down <= event.timestamp && event.timestamp <= up }
+            return event.timestamp == down && event.modifiers == flags
+        }
+    }
     private var presses = [Press?](repeating: nil, count: 128)
+    private var finished = [FinishedShortcut?](repeating: nil, count: 128)
     private var expiredPresses: (low: UInt64, high: UInt64) = (0, 0)
     public private(set) var nextPhysicalCheck: Double?
     public static let physicalReleaseDelay = 3.0
@@ -165,6 +181,11 @@ public struct KeyboardEventProcessor: Sendable {
     }
 
     private mutating func rememberExpired(_ index: Int) {
+        if let press = presses[index], press.timestamp != 0 {
+            // No up timestamp is known. The expiry bits handle late ups and
+            // repeats, while the original down must not re-arm the shortcut.
+            finished[index] = .init(down: press.timestamp, up: 0, flags: press.downFlags)
+        }
         let bit = UInt64(1) << (index % 64)
         if index < 64 { expiredPresses.low |= bit }
         else { expiredPresses.high |= bit }
@@ -281,8 +302,8 @@ public struct KeyboardEventProcessor: Sendable {
             let word = index < 64 ? expiredPresses.low : expiredPresses.high
             if word & (UInt64(1) << (index % 64)) != 0 { return true }
         }
-        guard event.timestamp != 0, let held = presses[index],
-              held.rule != nil || held.suppress else { return false }
+        guard let held = presses[index] else { return finished[index]?.matches(event) == true }
+        guard event.timestamp != 0, held.rule != nil || held.suppress else { return false }
         if event.phase == .up { return event.timestamp < held.timestamp }
         return event.timestamp <= max(held.timestamp, held.lastRepeatTimestamp)
     }
@@ -345,6 +366,9 @@ public struct KeyboardEventProcessor: Sendable {
         // Pairing takes precedence over new policy decisions, including pause.
         if let press = presses[index] {
             if event.phase == .up {
+                if (press.rule != nil || press.suppress), press.timestamp != 0 {
+                    finished[index] = .init(down: press.timestamp, up: event.timestamp, flags: press.downFlags)
+                }
                 presses[index] = nil; pressCount -= 1
                 if pressCount == 0 { nextPhysicalCheck = nil }
                 if pressCount == 0, observedNeutralEdge, event.modifiers.isEmpty, modifiers.aggregate.isEmpty {
@@ -375,6 +399,7 @@ public struct KeyboardEventProcessor: Sendable {
         if event.isRepeat { return .passThrough }
         // Only a fresh down can take ownership after an expired pair. A
         // delayed up followed by another delayed repeat is still stale.
+        if finished[index] != nil { finished[index] = nil }
         let expiredBit = UInt64(1) << (index % 64)
         if index < 64 { expiredPresses.low &= ~expiredBit }
         else { expiredPresses.high &= ~expiredBit }
