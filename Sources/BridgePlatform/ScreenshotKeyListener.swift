@@ -95,10 +95,16 @@ final class ScreenshotKeyListener: @unchecked Sendable {
             return false
         }
         if key == 53 {
-            if enabled, type == .keyDown, let activeRegion,
-               event.getIntegerValueField(.keyboardEventAutorepeat) == 0,
-               inputRouting.classify(evidence, physicalBackend: runtimePolicy?.input.backend ?? .eventTap) == .physicalFallback {
-                send?(.escape(activeRegion))
+            if enabled, type == .keyDown, evidence.isSystemHID,
+               event.getIntegerValueField(.keyboardEventAutorepeat) == 0, !secureInput() {
+                if let activeRegion {
+                    // The running native selector decides whether Esc cancelled it.
+                    send?(.escape(activeRegion))
+                } else {
+                    // Esc can precede the main-queue wake while the UI is busy.
+                    // Never save it up to cancel a future selection.
+                    inbox.cancelPendingLocalRegion(epoch: epoch, focus: focusRevision, at: event.timestamp)
+                }
             }
             return false
         }
@@ -131,7 +137,8 @@ final class ScreenshotKeyListener: @unchecked Sendable {
         let allowed = enabled && scope && !awaitingNeutral && localDelivery && !secureInput()
         let held = !nativeHeld.isEmpty
         let decision = nativeHeld.handle(key: key, evidence: evidence, source: captureSource, isDown: type == .keyDown,
-            isRepeat: event.getIntegerValueField(.keyboardEventAutorepeat) != 0, allowsCapture: allowed)
+            isRepeat: event.getIntegerValueField(.keyboardEventAutorepeat) != 0, allowsCapture: allowed,
+            timestamp: event.timestamp)
         if !enabled && held && nativeHeld.isEmpty { send?(.released) }
         if decision == .capture, let kind {
             let now = DispatchTime.now().uptimeNanoseconds
@@ -161,6 +168,17 @@ final class ScreenshotKeyInbox: @unchecked Sendable {
     private let lock = NSLock()
     private var pending = Batch()
     private var scheduled = false
+    func cancelPendingLocalRegion(epoch: UInt64, focus: UInt64, at timestamp: UInt64) {
+        lock.withLock {
+            guard let request = pending.capture, request.kind == .region, request.source == nil,
+                  request.epoch == epoch, request.focus == focus,
+                  timestamp == 0 || timestamp >= request.timestamp else { return }
+            pending.capture = nil
+            pending.rejected = false
+            // The existing wake still drains disable/release signals and can
+            // carry a fresh shortcut if it arrives before take().
+        }
+    }
     func offer(_ message: ScreenshotKeyListener.Message) -> Bool {
         lock.withLock {
             switch message {

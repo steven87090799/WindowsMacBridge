@@ -60,6 +60,102 @@ private final class ThumbnailBarrier: @unchecked Sendable {
         #expect(inbox.take().capture == nil)
     }
 
+    @Test func cancellingAPendingRegionPreservesOtherSignalsAndTheNextPress() {
+        let inbox = ScreenshotKeyInbox()
+        #expect(inbox.offer(.capture(.region, nil, 4, 7, 100)))
+        #expect(!inbox.offer(.released))
+        #expect(!inbox.offer(.capture(.region, nil, 4, 7, 101)))
+        inbox.cancelPendingLocalRegion(epoch: 4, focus: 7, at: 102)
+        #expect(!inbox.offer(.capture(.region, nil, 4, 7, 103)))
+        let batch = inbox.take()
+        #expect(batch.released && !batch.rejected && batch.capture?.timestamp == 103)
+        #expect(inbox.offer(.capture(.region, nil, 5, 8, 150)))
+        inbox.cancelPendingLocalRegion(epoch: 4, focus: 8, at: 151)
+        inbox.cancelPendingLocalRegion(epoch: 5, focus: 7, at: 151)
+        inbox.cancelPendingLocalRegion(epoch: 5, focus: 8, at: 149)
+        #expect(inbox.take().capture?.timestamp == 150)
+        let source = SourceWorkToken(origin: .init(), frame: .init())
+        #expect(inbox.offer(.capture(.region, source, 4, 7, 200)))
+        inbox.cancelPendingLocalRegion(epoch: 4, focus: 7, at: 201)
+        #expect(inbox.take().capture?.source == source)
+        #expect(inbox.offer(.capture(.fullScreen, nil, 4, 7, 300)))
+        inbox.cancelPendingLocalRegion(epoch: 4, focus: 7, at: 301)
+        #expect(inbox.take().capture?.kind == .fullScreen)
+    }
+
+    @Test func screenshotRedeliveryAndOldUpCannotStartOrReleaseAnotherCapture() {
+        var held = NativeScreenshotPresses()
+        let local = InputOriginEvidence(processID: 0, stateID: 1)
+        func edge(_ timestamp: UInt64, down: Bool = true, repeated: Bool = false) -> ScreenshotDecision {
+            held.handle(key: 21, evidence: local, source: nil, isDown: down, isRepeat: repeated,
+                        allowsCapture: true, timestamp: timestamp)
+        }
+        #expect(edge(10) == .capture)
+        #expect(edge(10) == .suppress)
+        #expect(edge(20) == .capture)
+        #expect(edge(15, down: false) == .suppress)
+        #expect(edge(16) == .suppress)
+        #expect(edge(22, repeated: true) == .suppress)
+        #expect(!held.isEmpty)
+        #expect(edge(23, down: false) == .suppress)
+        #expect(held.isEmpty)
+        #expect(edge(20) == .suppress)
+        #expect(held.isEmpty)
+        #expect(held.handle(key: 21, evidence: local, source: nil, isDown: true, isRepeat: false,
+                            allowsCapture: false, timestamp: 20) == .passThrough)
+        #expect(edge(30) == .capture)
+        #expect(edge(30, down: false) == .suppress)
+        #expect(held.isEmpty)
+        let remote = InputOriginEvidence(processID: 99, stateID: 2)
+        let token = SourceWorkToken(origin: .init(), frame: .init())
+        #expect(held.handle(key: 21, evidence: remote, source: token, isDown: true, isRepeat: false,
+                            allowsCapture: true, timestamp: 30) == .capture)
+        #expect(held.handle(key: 21, evidence: remote, source: token, isDown: false, isRepeat: false,
+                            allowsCapture: true, timestamp: 31) == .suppress)
+        #expect(held.isEmpty)
+    }
+
+    @Test(arguments: [InputBackend.eventTap, .deviceHID])
+    func escapeBeforeDeliveryCancelsOnlyTheQueuedLocalSelection(backend: InputBackend) async throws {
+        let board = NSPasteboard.withUniqueName(); defer { board.releaseGlobally() }
+        let version = board.changeCount
+        let stamp = DispatchTime.now().uptimeNanoseconds
+        let driver = DeliveryDriver()
+        let manager = ScreenshotManager(driver: driver, clipboard: board, authorization: { true },
+            captureDirectory: FileManager.default.temporaryDirectory, deliveryUptime: { stamp + 10 })
+        defer { manager.stop() }
+        var (policy, input) = configure(manager)
+        input.backend = backend
+        manager.applyRuntimePolicy(policy.transition(input), windowsKey: .option, printScreen: .snipping, hardwareFlags: [])
+        let key = try #require(CGEvent(keyboardEventSource: nil, virtualKey: 21, keyDown: true))
+        let escape = try #require(CGEvent(keyboardEventSource: nil, virtualKey: 53, keyDown: true))
+        for event in [key, escape] {
+            event.setIntegerValueField(.eventSourceUnixProcessID, value: 0)
+            event.setIntegerValueField(.eventSourceStateID, value: 1)
+            event.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(Int32.max))
+            event.timestamp = stamp
+        }
+        key.flags = [.maskShift, .maskCommand]
+        escape.flags = []
+        #expect(manager.handleNativeShortcut(.keyDown, event: key, secureInput: false) == nil)
+        #expect(manager.handleNativeShortcut(.keyDown, event: escape, secureInput: false) != nil)
+        #expect(manager.handleNativeShortcut(.keyUp, event: key, secureInput: false) == nil)
+        await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+        #expect(driver.launches == 0 && !manager.status.isBusy && board.changeCount == version)
+
+        // An unrelated producer and autorepeat cannot cancel the next press.
+        #expect(manager.handleNativeShortcut(.keyDown, event: key, secureInput: false) == nil)
+        escape.setIntegerValueField(.eventSourceUnixProcessID, value: 42)
+        #expect(manager.handleNativeShortcut(.keyDown, event: escape, secureInput: false) != nil)
+        escape.setIntegerValueField(.eventSourceUnixProcessID, value: 0)
+        escape.setIntegerValueField(.keyboardEventAutorepeat, value: 1)
+        #expect(manager.handleNativeShortcut(.keyDown, event: escape, secureInput: false) != nil)
+        #expect(manager.handleNativeShortcut(.keyUp, event: key, secureInput: false) == nil)
+        await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+        #expect(driver.launches == 1 && manager.status.isBusy && board.changeCount == version)
+        driver.completion?(1, .userCancelled)
+    }
+
     enum DeliveryChange: CaseIterable, Sendable {
         case unchanged, foreground, clipboard, focusBeforeDelivery, expired
     }
