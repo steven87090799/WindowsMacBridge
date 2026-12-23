@@ -2,6 +2,7 @@
 set -euo pipefail
 task_root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$task_root"
+source "$task_root/scripts/distribution.sh"
 source "$task_root/scripts/build-environment.sh"
 bash "$task_root/scripts/prepare-hid-backend.sh"
 configuration="${CONFIGURATION:-release}"
@@ -36,6 +37,7 @@ if [[ "$bridge_ocr_feature" == enabled ]]; then
 fi
 cp "$task_root/Resources/Info.plist" "$app_directory/Contents/Info.plist"
 source "$task_root/scripts/source-version.sh"
+bridge_require_checkout "$bridge_revision" "$bridge_source_state"
 bridge_build_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 /usr/libexec/PlistBuddy -c "Add :WMBGitRevision string $bridge_revision" "$app_directory/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Add :WMBBuildDateUTC string $bridge_build_date" "$app_directory/Contents/Info.plist"
@@ -46,8 +48,25 @@ done
 cp "$task_root/Resources/UserGuide.md" "$app_directory/Contents/Resources/UserGuide.md"
 cp "$task_root/Resources/AcceptanceGuide.md" "$app_directory/Contents/Resources/AcceptanceGuide.md"
 cp "$task_root/Resources/TwoMacAcceptance.md" "$app_directory/Contents/Resources/TwoMacAcceptance.md"
-cp "$task_root/Resources/Installer/LaunchEmbeddedInstall.sh" "$app_directory/Contents/Resources/LaunchEmbeddedInstall.sh"
-cp "$task_root/Resources/Installer/LaunchEmbeddedUninstall.sh" "$app_directory/Contents/Resources/LaunchEmbeddedUninstall.sh"
+/usr/libexec/PlistBuddy -c "Add :WMBDistribution string $bridge_distribution" "$app_directory/Contents/Info.plist"
+if [[ "$bridge_distribution" == public ]]; then
+    /usr/libexec/PlistBuddy -c "Add :WMBPublisherTeamID string $BRIDGE_PUBLISHER_TEAM_ID" "$app_directory/Contents/Info.plist"
+fi
+for operation in Install Uninstall; do
+    launcher="LaunchEmbedded$operation.sh"
+    installed="$app_directory/Contents/Resources/$launcher"
+    {
+        # Never source a second user-writable file while waiting for authorization.
+        if [[ "$operation" == Install ]]; then /bin/cat "$task_root/Resources/Installer/AppProcess.sh"; fi
+        if [[ "$bridge_distribution" == public ]]; then
+            /usr/bin/sed "s/@WMB_PUBLISHER_TEAM@/$BRIDGE_PUBLISHER_TEAM_ID/g" "$task_root/Resources/Installer/$launcher"
+        else
+            /bin/cat "$task_root/Resources/Installer/$launcher"
+        fi
+    } > "$installed"
+    launcher_sha="$(/usr/bin/shasum -a 256 "$installed" | /usr/bin/cut -d ' ' -f 1)"
+    /usr/libexec/PlistBuddy -c "Add :WMB${operation}SHA256 string $launcher_sha" "$app_directory/Contents/Info.plist"
+done
 cp "$task_root/Resources/Installer/AppProcess.sh" "$app_directory/Contents/Resources/AppProcess.sh"
 cp "$task_root/Resources/Installer/RelaunchApp.sh" "$app_directory/Contents/Resources/RelaunchApp.sh"
 /usr/bin/ditto "$task_root/Resources/Licenses" "$app_directory/Contents/Resources/Licenses"
@@ -78,13 +97,13 @@ python3 "$task_root/scripts/verify-build-sdk.py" "$bridge_sdk_version" "${bridge
 # Only generated app metadata is affected, never source files or user documents.
 /usr/bin/xattr -dr com.apple.FinderInfo "$app_directory" 2>/dev/null || true
 /usr/bin/xattr -dr com.apple.ResourceFork "$app_directory" 2>/dev/null || true
-/usr/bin/codesign --force --sign "${CODE_SIGN_IDENTITY:--}" --options runtime "$app_directory/Contents/Helpers/WindowsMacBridgeRecovery"
+/usr/bin/codesign "${bridge_sign[@]}" "$app_directory/Contents/Helpers/WindowsMacBridgeRecovery"
 if [[ "$bridge_ocr_feature" == enabled ]]; then
-    /usr/bin/codesign --force --sign "${CODE_SIGN_IDENTITY:--}" --options runtime "$app_directory/Contents/Helpers/WindowsMacBridgeTextWorker"
+    /usr/bin/codesign "${bridge_sign[@]}" "$app_directory/Contents/Helpers/WindowsMacBridgeTextWorker"
 fi
-/usr/bin/codesign --force --sign "${CODE_SIGN_IDENTITY:--}" --options runtime \
+/usr/bin/codesign "${bridge_sign[@]}" \
     --entitlements "$task_root/Extensions/FinderSync/Entitlements.plist" "$extension_directory"
-/usr/bin/codesign --force --sign "${CODE_SIGN_IDENTITY:--}" --options runtime \
+/usr/bin/codesign "${bridge_sign[@]}" \
     --entitlements "$task_root/Resources/AppEntitlements.plist" "$app_directory"
 /usr/bin/codesign --verify --strict "$app_directory"
 if [[ "$bridge_ocr_feature" == enabled ]]; then "$app_directory/Contents/Helpers/WindowsMacBridgeTextWorker" --self-check; fi

@@ -7,6 +7,8 @@ struct RemoteCalibrationView: View {
     let status: RemoteCalibrationStatus
     let canCalibrate: Bool
     let preferenceNotice: String?
+    var offlinePreferences: [RemoteSourcePreference] = []
+    var onRemoveOffline: (String) -> Void = { _ in }
     var onDiscover: () -> Void = {}
     var onOpenSettings: () -> Void = {}
     var onConfirm: () -> Void = {}
@@ -14,6 +16,7 @@ struct RemoteCalibrationView: View {
     var onUndo: () -> Void = {}
     var onCalibrate: (RemoteSourceStatus) -> Void = { _ in }
     var onReset: (RemoteSourceStatus) -> Void = { _ in }
+    var onEndPendingWork: (RemoteSourceStatus) -> Void = { _ in }
     var onTransport: (RemoteTransport, RemoteSourceStatus) -> Void = { _, _ in }
     var onSemantics: (RemoteSemantics, RemoteSourceStatus) -> Void = { _, _ in }
     var body: some View {
@@ -47,7 +50,8 @@ struct RemoteCalibrationView: View {
                 }
                 HStack {
                     if status.phase == .review {
-                        Button("確認並套用結果", action: onConfirm).buttonStyle(.borderedProminent)
+                        Button(status.candidate == .automatic ? "確認使用逐鍵自動判定" : "確認並套用結果",
+                               action: onConfirm).buttonStyle(.borderedProminent)
                     }
                     if status.isActive {
                         Button("取消校準", action: onCancel)
@@ -67,6 +71,14 @@ struct RemoteCalibrationView: View {
                 Section(source.displayName) {
                     LabeledContent("輸入狀態", value: source.observedInput ? "已觀察到此來源的輸入" : "已偵測到軟體，尚未觀察到輸入")
                     Text("來源程序 \(source.processID)").font(.caption).foregroundStyle(.secondary)
+                    if source.googleTransportConflict {
+                        Text("實際偵測為 Chrome Remote Desktop，與下方設定不同。若快捷鍵失效，可按「恢復自動判定」清除這個來源的手動選擇。")
+                            .foregroundStyle(.orange)
+                    } else if source.confidence == .known && source.detectedTransport == .googleRemoteDesktop &&
+                                source.semantics != .automatic {
+                        Text("Google 網頁可能同時送出原始 Ctrl 和已轉換的 ⌘。若部分快捷鍵失效，可按「恢復自動判定」逐鍵處理。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     Picker("遠端軟體", selection: Binding(get: { source.transport }, set: { onTransport($0, source) })) {
                         ForEach(RemoteTransport.allCases, id: \.self) { Text($0.title).tag($0) }
                     }
@@ -82,10 +94,26 @@ struct RemoteCalibrationView: View {
                         Text(source.learned ? "已套用校準結果" : "自動／手動設定")
                             .font(.caption).foregroundStyle(.secondary)
                     }
+                    Button("取消此主機的待處理操作") { onEndPendingWork(source) }
+                        .help("斷線或更換控制端後，放開所有按鍵再按此按鈕。會撤銷此主機的舊剪下與校準資格，保留已存設定。")
+                }
+            }
+            if !offlinePreferences.isEmpty {
+                Section("未連線的已存來源") {
+                    ForEach(offlinePreferences, id: \.identity) { preference in
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text("\(preference.transport.title) · \(preference.identity.prefix(10))")
+                                Text(preference.semantics.title).font(.caption)
+                            }
+                            Spacer()
+                            Button("移除偏好") { onRemoveOffline(preference.identity) }.disabled(status.isActive)
+                        }
+                    }
                 }
             }
             Section {
-                Text("原始 Windows 按鍵需要本機翻譯；已轉成 Mac 的按鍵保持原樣。未知來源的自動模式保持原樣。校準結果只代表本次觀察，遠端軟體或設定改變後可重新校準。")
+                Text("使用 Chrome 遠端桌面時，在接收按鍵的 Mac 確認 Google 主機已收到輸入。控制端可從選單列開啟「Chrome 網頁遠端直通」，適用所有 Chrome 分頁。先在接收端同一份文件試複製、貼上與復原，再另測跨機剪貼簿同步。")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -101,10 +129,15 @@ extension RemoteCalibrationView {
         self.init(sources: controller.remoteSources, status: controller.calibrationStatus,
                   canCalibrate: controller.canCalibrateRemote, preferenceNotice: controller.remotePreferenceNotice)
         onDiscover = controller.discoverRemoteSources
+        offlinePreferences = controller.settings.remoteSources.filter { preference in
+            !controller.remoteSources.contains { $0.identity == preference.identity }
+        }
+        onRemoveOffline = controller.removeRemotePreference
         onOpenSettings = { controller.settingsPage = .general }
         onConfirm = controller.confirmRemoteCalibration; onCancel = controller.cancelRemoteCalibration
         onUndo = controller.undoRemoteCalibration; onCalibrate = controller.calibrateRemote
         onReset = controller.resetRemotePreference
+        onEndPendingWork = controller.endPendingRemoteWork
         onTransport = { controller.setRemoteTransport($0, source: $1) }
         onSemantics = { controller.setRemoteSemantics($0, source: $1) }
     }

@@ -28,6 +28,12 @@ final class DeviceCapture {
         let roles: [UInt32: HIDElementRole], neutralElements: [IOHIDElement]
         let hasPointing: Bool
         var seized = false, observed = false
+        struct Hold {
+            let element: IOHIDElement
+            var evidence: HeldReleaseEvidence
+        }
+        // Indexed only by validated descriptor cookies (at most 2048).
+        var holds: [UInt32: Hold] = [:]
         var retry = CaptureRetry()
         var retryWork: DispatchWorkItem?
         func resetAttempts() {
@@ -143,8 +149,7 @@ final class DeviceCapture {
                 pointing.disconnect(d.id); _ = pointing.register(d.id)
                 if d.seized { sendOutput() }
                 if d.seized && d.hasPointing { flushPointing(force: true) }
-                IOHIDDeviceClose(d.hid, d.seized ? IOOptionBits(kIOHIDOptionsTypeSeizeDevice) : 0)
-                d.seized = false; d.observed = false
+                closeDevice(d)
             }
         }
         config = next
@@ -167,11 +172,15 @@ final class DeviceCapture {
         else if devices.contains(where: { $0.seized }) { sendOutput() }
         tick()
     }
-    func stop(completion: (() -> Void)? = nil) {
+    @discardableResult func stop(completion: (() -> Void)? = nil) -> Bool {
         config = HIDConfiguration(); heldSafety.cancel(); consoleSessionValid = false
-        if let completion { teardownReplies.append(completion) }
+        if let completion {
+            guard teardownReplies.count < 8 else { return false }
+            teardownReplies.append(completion)
+        }
         stopCapture()
         if !tearingDown { finishTeardown() }
+        return true
     }
     private func finishTeardown() {
         let replies = teardownReplies; teardownReplies.removeAll()
@@ -182,8 +191,15 @@ final class DeviceCapture {
         client = nil; tearingDown = true
         wmb_virtual_hid_set_status_callback(old, nil, nil)
         let keepRelayAlive = relay
+        // A stuck driver destructor cannot be cancelled safely. Exit this
+        // helper without ACK; the host must verify process death or latch.
+        let deadline = SourceWorkGate()
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.5) {
+            if deadline.isCurrent { _exit(74) }
+        }
         Self.teardownQueue.async { [weak self] in
             withExtendedLifetime(keepRelayAlive) { wmb_virtual_hid_destroy(old) }
+            deadline.invalidate()
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 tearingDown = false; finishTeardown()
@@ -198,7 +214,26 @@ final class DeviceCapture {
     private func stopCapture() {
         actions.removeAll(keepingCapacity: true)
         execute(lifecycle.stop()); engine.invalidate(); report = .init()
+        // Waiting-for-neutral may own observation handles even before
+        // CaptureLifecycle has committed a physical capture.
+        for device in devices {
+            device.resetAttempts()
+            if device.observed || device.seized { closeDevice(device) }
+        }
         destroyVirtualClient()
+    }
+    private func closeDevice(_ device: Device, removed: Bool = false) {
+        guard device.seized || device.observed else { return }
+        let options = device.seized ? IOOptionBits(kIOHIDOptionsTypeSeizeDevice) : 0
+        let result = IOHIDDeviceClose(device.hid, options)
+        guard result == kIOReturnSuccess || (removed && result == kIOReturnNoDevice) else {
+            // Never claim release or re-open a device of uncertain ownership.
+            // Kernel closes the process handles. Host release stays gated
+            // until the existing exit watcher independently confirms death.
+            if let client { wmb_virtual_hid_reset(client) }
+            _exit(74)
+        }
+        device.seized = false; device.observed = false; device.holds.removeAll(keepingCapacity: true)
     }
     private func added(_ hid: IOHIDDevice) {
         guard devices.count < 16, !devices.contains(where: { $0.hid == hid }) else { return }
@@ -249,7 +284,7 @@ final class DeviceCapture {
         device.resetAttempts()
         devices.remove(at: i); engine.disconnect(device.id)
         pointing.disconnect(device.id)
-        if device.seized || device.observed { IOHIDDeviceClose(hid, device.seized ? IOOptionBits(kIOHIDOptionsTypeSeizeDevice) : 0) }
+        closeDevice(device, removed: true)
         IOHIDDeviceUnscheduleFromRunLoop(hid, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
         if devices.contains(where: { $0.seized }) { sendOutput() }
         if ownedPointing { flushPointing(force: true) }
@@ -271,8 +306,7 @@ final class DeviceCapture {
                 engine.invalidate()
             case .closePhysicalDevices:
                 for device in devices where device.seized || device.observed {
-                    IOHIDDeviceClose(device.hid, device.seized ? IOOptionBits(kIOHIDOptionsTypeSeizeDevice) : 0)
-                    device.seized = false; device.observed = false
+                    closeDevice(device)
                     engine.disconnect(device.id); _ = engine.register(device.id, builtIn: device.builtIn)
                     pointing.disconnect(device.id); _ = pointing.register(device.id)
                 }
@@ -280,7 +314,7 @@ final class DeviceCapture {
                 var opened = devices.contains(where: { selected($0) && captureReady($0) })
                 var neutralAfterSeize = true
                 for device in devices where selected(device) && captureReady(device) {
-                    if device.observed { IOHIDDeviceClose(device.hid, 0); device.observed = false }
+                    if device.observed { closeDevice(device) }
                     guard IOHIDDeviceOpen(device.hid, IOOptionBits(kIOHIDOptionsTypeSeizeDevice)) == kIOReturnSuccess else { opened = false; break }
                     device.seized = true
                     // Recheck after the open: a key pressed in the observation/open gap aborts capture.
@@ -372,11 +406,11 @@ final class DeviceCapture {
             if lifecycle.phase == .capturing {
                 for d in devices where selected(d) && captureReady(d) && d.observed && !d.seized && neutral(d) {
                     guard d.retryWork == nil, !d.retry.exhausted else { continue }
-                    IOHIDDeviceClose(d.hid, 0); d.observed = false
+                    closeDevice(d)
                     if IOHIDDeviceOpen(d.hid, IOOptionBits(kIOHIDOptionsTypeSeizeDevice)) == kIOReturnSuccess {
                         d.seized = true
                         if !neutral(d) {
-                            IOHIDDeviceClose(d.hid, IOOptionBits(kIOHIDOptionsTypeSeizeDevice)); d.seized = false
+                            closeDevice(d)
                         }
                     }
                     if d.seized { d.resetAttempts() }
@@ -396,10 +430,9 @@ final class DeviceCapture {
         p.keysNeutral = lifecycle.phase == .capturing || (!readyTargets.isEmpty && readyTargets.allSatisfy { ($0.observed || $0.seized) && neutral($0) })
         execute(lifecycle.update(p, now: now))
         if !valid || !status.driverReady || lifecycle.phase == .faulted {
-            for d in devices where d.observed { IOHIDDeviceClose(d.hid, 0); d.observed = false }
+            for d in devices where d.observed { closeDevice(d) }
         }
         if !valid {
-            for d in devices where d.observed { IOHIDDeviceClose(d.hid, 0); d.observed = false }
             destroyVirtualClient()
         }
         // Allow-listed actions leave the device callback via a small queue.
@@ -441,9 +474,23 @@ final class DeviceCapture {
         let held = report.modifiers != 0 || report.fn || report.key_count != 0 || report.consumer_count != 0 ||
             report.top_case_count != 0 || report.vendor_count != 0 || report.desktop_count != 0
         let deadline = HeldSafetyPolicy.deadline(
-            capturing: config.enabled && devices.contains(where: { $0.seized }), heldOutput: held,
+            capturing: config.enabled && devices.contains(where: { $0.seized }),
+            heldOutput: held || devices.contains(where: { !$0.holds.isEmpty }),
             pointingButtons: pointing.buttons, outstandingReports: client.map { wmb_virtual_hid_outstanding($0) } ?? 0)
-        heldSafety.schedule(after: deadline) { [weak self] in self?.tick() }
+        heldSafety.schedule(after: deadline) { [weak self] in self?.checkHeldState() }
+    }
+    private func checkHeldState() {
+        for device in devices where device.seized && !device.holds.isEmpty {
+            for cookie in Array(device.holds.keys) {
+                guard let element = device.holds[cookie]?.element else { continue }
+                let neutral = wmb_hid_neutral_timestamp(device.hid, element)
+                if device.holds[cookie]?.evidence.confirmsRelease(neutralTimestamp: neutral) == true {
+                    failClose("實體放鍵與擷取紀錄不一致，已停止擷取。請放開按鍵後重新啟動引擎。")
+                    return
+                }
+            }
+        }
+        tick()
     }
     private func received(_ result: IOReturn, value: IOHIDValue) {
         let started = DispatchTime.now().uptimeNanoseconds
@@ -464,6 +511,11 @@ final class DeviceCapture {
         // devices back now and let tick re-evaluate. They are not device faults.
         guard config.enabled, config.sessionActive, consoleSessionValid, !IsSecureEventInputEnabled() else {
             execute(lifecycle.stop()); scheduleTick(); return
+        }
+        if role == .key || role == .button {
+            let cookie = IOHIDElementGetCookie(element)
+            if IOHIDValueGetIntegerValue(value) == 0 { device.holds.removeValue(forKey: cookie) }
+            else { device.holds[cookie] = .init(element: element, evidence: .init(down: IOHIDValueGetTimeStamp(value))) }
         }
         if role.pointing { receivePointing(device, role: role, value: value); return }
         guard let usage = UInt16(exactly: IOHIDElementGetUsage(element)) else { failClose("輸入狀態失效；擷取已停止。"); return }

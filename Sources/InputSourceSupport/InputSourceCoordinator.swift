@@ -47,7 +47,7 @@ public struct InputSourceStatus: Equatable, Sendable {
     private var issue: String?
     private var loginIssue: String?
     private var suspension: InputSourceSuspension? = .unknownApplication
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
     private let hotkeyEnabledKey = "inputSource.hotkeyEnabled"
 
     public convenience init() {
@@ -55,7 +55,8 @@ public struct InputSourceStatus: Equatable, Sendable {
         self.init(controller: GuardController())
     }
 
-    init(controller: GuardController) {
+    init(controller: GuardController, defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         self.controller = controller
         controller.selectionAllowed = { [weak self] in
             guard let self else { return false }
@@ -79,7 +80,7 @@ public struct InputSourceStatus: Equatable, Sendable {
         started = false
         hotkey?.stop(); hotkey = nil; hotkeyRegistered = false
         controller.stop()
-        FileLogger.shared.flush()
+        if controller.observesSystem { FileLogger.shared.flush() }
     }
 
     public func updateRuntimePolicy(_ policy: RuntimePolicySnapshot, protection reason: InputSourceSuspension?) {
@@ -116,10 +117,12 @@ public struct InputSourceStatus: Equatable, Sendable {
     }
     public func setPreset(_ preset: HotkeyPreset) {
         // Register before saving, preserving the previous working binding on failure.
-        if hotkeyRegistered, let hotkey {
+        if started, suspension == nil, defaults.bool(forKey: hotkeyEnabledKey) {
+            if hotkey == nil { synchronizeHotkey() }
+            guard let hotkey else { return }
             let status = hotkey.register(preset)
+            hotkeyRegistered = hotkey.isRegistered
             guard status == noErr else {
-                hotkeyRegistered = hotkey.isRegistered
                 hotkeyIssue = "快捷鍵無法註冊（OSStatus \(status)）；已嘗試恢復原設定。"
                 emit(); return
             }
@@ -196,6 +199,10 @@ public struct InputSourceStatus: Equatable, Sendable {
         guard suspension == nil else { hotkey?.suspend(); hotkeyRegistered = false; return }
         if hotkey == nil {
             hotkey = HotkeyManager()
+            hotkey?.onOverflow = { [weak self] in
+                self?.issue = "切換要求超過待處理上限，請確認目前輸入法後再試。"
+                self?.emit()
+            }
             hotkey?.onHotkey = { [weak self] in
                 guard let self, self.hotkeyRegistered,
                       self.defaults.bool(forKey: self.hotkeyEnabledKey) else { return }

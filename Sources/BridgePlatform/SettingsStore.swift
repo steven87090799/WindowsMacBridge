@@ -27,7 +27,17 @@ public struct BridgeSettings: Codable, Equatable, Sendable {
     public var finderBrightnessEnterEnabled = false
     public var remoteSources: [RemoteSourcePreference] = []
     public var deviceInputs: [DeviceInputPreference] = []
-    public var printScreenBehavior: PrintScreenBehavior = .snipping
+    // Keep the old enum on disk so rolling back still decodes the other
+    // settings. Older builds ignore the optional F13 pass-through preference.
+    fileprivate var printScreenAction: PrintScreenBehavior = .snipping
+    private var preserveF13: Bool?
+    public var printScreenBehavior: PrintScreenBehavior {
+        get { preserveF13 == true ? .passThrough : printScreenAction }
+        set {
+            preserveF13 = newValue == .passThrough ? true : nil
+            if newValue != .passThrough { printScreenAction = newValue }
+        }
+    }
     public init() {}
     /// Remote preference changes must not advance physical HID generation or release its keys.
     public var physicalPolicySettings: Self {
@@ -51,7 +61,8 @@ public struct BridgeSettings: Codable, Equatable, Sendable {
         case schemaVersion, enabled, overrides, keyboardScope, finderEnabled, allowIMEShortcuts, inputBackend, screenshotAutoCopy, isAdvancedModeEnabled
         case finderPermanentDeleteEnabled, textNavigationEnabled, altF4Enabled
         case macBookFnControlSwap, windowsKeyModifier, winRunEnabled, winSettingsEnabled, winTaskViewEnabled
-        case finderBrightnessEnterEnabled, remoteSources, deviceInputs, printScreenBehavior
+        case finderBrightnessEnterEnabled, remoteSources, deviceInputs, preserveF13
+        case printScreenAction = "printScreenBehavior"
     }
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -79,7 +90,8 @@ public struct BridgeSettings: Codable, Equatable, Sendable {
         // legacy backend/App choices remain intact. The next save removes the obsolete field.
         remoteSources = try values.decodeIfPresent([RemoteSourcePreference].self, forKey: .remoteSources) ?? []
         deviceInputs = try values.decodeIfPresent([DeviceInputPreference].self, forKey: .deviceInputs) ?? []
-        printScreenBehavior = try values.decodeIfPresent(PrintScreenBehavior.self, forKey: .printScreenBehavior) ?? .snipping
+        printScreenAction = try values.decodeIfPresent(PrintScreenBehavior.self, forKey: .printScreenAction) ?? .snipping
+        preserveF13 = try values.decodeIfPresent(Bool.self, forKey: .preserveF13)
     }
 }
 
@@ -88,16 +100,23 @@ public struct BridgeSettings: Codable, Equatable, Sendable {
     private let defaults: UserDefaults
     public private(set) var settings: BridgeSettings
     public private(set) var errorMessage: String?
+    public private(set) var requiresRecovery = false
+    private var savedData: Data?
+    private static let key = "bridge.settings.v1"
+    private static let backupKey = "bridge.settings.unreadable.backup"
     public init(defaults: UserDefaults = .standard, portableHost: Bool? = nil) {
         self.defaults = defaults
         let defaultModifier: WindowsKeyModifier = .option
-        if let data = defaults.data(forKey: "bridge.settings.v1") {
+        if let stored = defaults.object(forKey: Self.key) {
             do {
-                guard data.count <= Self.maximumEncodedBytes else { throw CocoaError(.coderReadCorrupt) }
+                guard let data = stored as? Data, data.count <= Self.maximumEncodedBytes else { throw CocoaError(.coderReadCorrupt) }
                 let loaded = try JSONDecoder().decode(BridgeSettings.self, from: data)
                 guard (1...6).contains(loaded.schemaVersion), loaded.valid else { throw CocoaError(.coderReadCorrupt) }
                 settings = loaded
+                savedData = data
                 settings.schemaVersion = 6
+                settings.deviceInputs.removeAll { $0.experience == .windows }
+                settings.remoteSources.removeAll { $0.semantics == .automatic && $0.transport == .generic && !$0.learned }
                 // Older files without these fields get host defaults. A stored
                 // false is an explicit choice and must never be overwritten.
                 if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
@@ -106,7 +125,8 @@ public struct BridgeSettings: Codable, Equatable, Sendable {
                 }
             } catch {
                 settings = .safeFallback
-                errorMessage = "設定無法讀取，已使用停用的安全預設；原資料未覆寫。"
+                requiresRecovery = true
+                errorMessage = "設定損壞、超出限制或需要較新版本。已停止寫入並保留原資料。"
             }
         } else {
             settings = BridgeSettings()
@@ -115,6 +135,12 @@ public struct BridgeSettings: Codable, Equatable, Sendable {
         }
     }
     public func update(_ body: (inout BridgeSettings) -> Void) {
+        guard !requiresRecovery else { return }
+        let current = defaults.object(forKey: Self.key)
+        guard (current == nil && savedData == nil) || (savedData != nil && current as? Data == savedData) else {
+            errorMessage = "其他程序已變更設定，未覆寫。請重新開啟 App 讀取最新設定。"
+            return
+        }
         var next = settings
         body(&next)
         do {
@@ -124,9 +150,29 @@ public struct BridgeSettings: Codable, Equatable, Sendable {
                 errorMessage = "設定超過 64 KiB，未儲存；原設定已保留。"
                 return
             }
-            defaults.set(data, forKey: "bridge.settings.v1")
+            defaults.set(data, forKey: Self.key)
+            guard defaults.data(forKey: Self.key) == data else { throw CocoaError(.fileWriteUnknown) }
+            savedData = data
             settings = next; errorMessage = nil
         } catch { errorMessage = "設定儲存失敗。" }
+    }
+
+    /// Invoked only after explicit confirmation. Keep exactly one recovery
+    /// copy and never replace an earlier backup or a subsequently valid file.
+    public func resetUnreadableSettings() {
+        guard requiresRecovery, let value = defaults.object(forKey: Self.key) as? NSObject,
+              SettingsStore(defaults: defaults).requiresRecovery else { return }
+        if let previous = defaults.object(forKey: Self.backupKey) as? NSObject, !previous.isEqual(value) {
+            errorMessage = "已有其他設定備份，已保留所有資料。請改用可讀取此版本設定的 App。"
+            return
+        }
+        defaults.set(value, forKey: Self.backupKey)
+        guard let backup = defaults.object(forKey: Self.backupKey) as? NSObject, backup.isEqual(value),
+              let current = defaults.object(forKey: Self.key) as? NSObject, current.isEqual(value),
+              let data = try? JSONEncoder().encode(BridgeSettings.safeFallback) else { return }
+        defaults.set(data, forKey: Self.key)
+        guard defaults.data(forKey: Self.key) == data else { return }
+        requiresRecovery = false; savedData = data; settings = .safeFallback; errorMessage = nil
     }
 
     public func setMacBookKeyboardMode(_ enabled: Bool) {
@@ -159,6 +205,7 @@ public struct BridgeSettings: Codable, Equatable, Sendable {
             $0.remoteSources = preserved.remoteSources
             $0.deviceInputs = preserved.deviceInputs
             $0.printScreenBehavior = preserved.printScreenBehavior
+            $0.printScreenAction = preserved.printScreenAction
             $0.overrides.merge(existingOverrides) { _, existing in existing }
             $0.overrides["com.openai.codex"] = .macOS
         }

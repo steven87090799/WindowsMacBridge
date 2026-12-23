@@ -100,6 +100,11 @@ public struct RemoteProducer: Equatable, Sendable {
         self.transport = transport; self.confidence = confidence; self.semantics = semantics
         self.independentFlags = independentFlags; self.kind = kind; self.work = work
     }
+    /// Only the signed Google host adapter supplies source-local flags. A
+    /// transport chosen by hand cannot grant that capability to another PID.
+    public var hasVerifiedGoogleFlags: Bool {
+        kind == .remote && confidence == .known && independentFlags && transport == .googleRemoteDesktop
+    }
     /// Keyboard and pointer events must agree on automatic source eligibility.
     public var allowsAutomaticWindowsRules: Bool {
         confidence == .known && (transport == .googleRemoteDesktop || transport == .vnc)

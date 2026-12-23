@@ -16,6 +16,7 @@ private struct NativeKeyboardObservation: @unchecked Sendable {
     let port: IONotificationPortRef
     let context: NativeKeyboardObservationContext
     var iterators: [io_iterator_t] = []
+    var terminationIterator: io_iterator_t?
     func close() {
         context.owner = nil
         IONotificationPortSetDispatchQueue(port, nil)
@@ -27,12 +28,13 @@ private struct NativeKeyboardObservation: @unchecked Sendable {
 /// Apple TN2450 service properties. The client cannot receive a keyboard event stream.
 @MainActor public final class NativeMacBookKeyboardBackend: MacBookKeyboardMappingBackend {
     public let portable: Bool
-    public let bootID: String
-    public var keysNeutral: Bool {
-        let flags = CGEventSource.flagsState(.hidSystemState)
-        guard flags.intersection([.maskControl, .maskCommand, .maskAlternate, .maskShift, .maskSecondaryFn]).isEmpty else { return false }
-        return !(UInt16(0)..<128).contains { $0 != 57 && CGEventSource.keyState(.hidSystemState, key: $0) }
+    private var cachedBootID = ""
+    public var bootID: String {
+        if cachedBootID.isEmpty { cachedBootID = Self.readBootID() }
+        return cachedBootID
     }
+    private var terminatedIDs: [UInt64] = []
+    public var keysNeutral: Bool { HardwareModifierGate.isNeutral() }
     private let client: IOHIDEventSystemClient
     private var handles: [UInt64: IOHIDServiceClient] = [:]
     private var observation: NativeKeyboardObservation?
@@ -54,12 +56,14 @@ private struct NativeKeyboardObservation: @unchecked Sendable {
                 kCFAllocatorDefault, 0)?.takeRetainedValue() as? NSNumber)?.boolValue == true
             IOObjectRelease(battery)
         } else { portable = false }
+    }
+    private static func readBootID() -> String {
         var size = 0
         if sysctlbyname("kern.bootsessionuuid", nil, &size, nil, 0) == 0 && (1...128).contains(size) {
             var bytes = [CChar](repeating: 0, count: size)
-            bootID = sysctlbyname("kern.bootsessionuuid", &bytes, &size, nil, 0) == 0 ?
+            return sysctlbyname("kern.bootsessionuuid", &bytes, &size, nil, 0) == 0 ?
                 String(decoding: bytes.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }, as: UTF8.self) : ""
-        } else { bootID = "" }
+        } else { return "" }
     }
     /// Apple Silicon portables publish well over 100 non-keyboard event services
     /// (sensors, buttons, lid). Bound the scan and the keyboard rows separately;
@@ -112,13 +116,27 @@ private struct NativeKeyboardObservation: @unchecked Sendable {
     }
     // TN2450 specifies UserKeyMapping with HIDKeyboardModifierMappingSrc/Dst.
     // The system ModifierMappingPairs table is read only for conflict detection.
-    public func write(_ mapping: [NativeKeyMapping], serviceID: UInt64) -> Bool {
-        guard MacBookFnControlMapping.valid(mapping), let service = handles[serviceID],
-              services()?.contains(where: { $0.identity.registryID == serviceID &&
-                  $0.identity.isLocalMacBookKeyboard(portable: portable) }) == true else { return false }
+    public func confirmedRemoved(serviceID: UInt64) -> Bool {
+        guard let index = terminatedIDs.firstIndex(of: serviceID) else { return false }
+        terminatedIDs.remove(at: index)
+        return true
+    }
+    public func write(_ mapping: [NativeKeyMapping], replacing expected: MacBookKeyboardService) -> MacBookMappingWrite {
+        let id = expected.identity.registryID
+        guard MacBookFnControlMapping.valid(mapping), expected.identity.isLocalMacBookKeyboard(portable: portable),
+              let service = handles[id], let registryID = IOHIDServiceClientGetRegistryID(service) as? NSNumber,
+              registryID.uint64Value == id else { return .conflict }
         let value = mapping.map { [Self.sourceKey: NSNumber(value: $0.source),
                                   Self.destinationKey: NSNumber(value: $0.destination)] }
+        // macOS exposes no compare-and-swap for UserKeyMapping. Read both
+        // tables on the very handle being mutated and check neutrality last.
+        guard let user = expected.userMapping, let modifiers = expected.modifierMapping,
+              Self.decode(IOHIDServiceClientCopyProperty(service, kIOHIDUserKeyUsageMapKey as CFString)) == user,
+              Self.decode(IOHIDServiceClientCopyProperty(service, kIOHIDKeyboardModifierMappingPairsKey as CFString)) == modifiers
+        else { return .conflict }
+        guard keysNeutral else { return .modifiersHeld }
         return IOHIDServiceClientSetProperty(service, kIOHIDUserKeyUsageMapKey as CFString, value as CFArray)
+            ? .submitted : .rejected
     }
     static func decode(_ value: Any?) -> [NativeKeyMapping]? {
         guard let value else { return [] }
@@ -156,31 +174,45 @@ private struct NativeKeyboardObservation: @unchecked Sendable {
             }
             var iterator: io_iterator_t = 0
             let result = IOServiceAddMatchingNotification(created, notification, matching, { pointer, iterator in
-                while case let service = IOIteratorNext(iterator), service != 0 { IOObjectRelease(service) }
-                guard let pointer else { return }
                 MainActor.assumeIsolated {
-                    Unmanaged<NativeKeyboardObservationContext>.fromOpaque(pointer).takeUnretainedValue().owner?.scheduleChange()
+                    let owner = pointer.flatMap { Unmanaged<NativeKeyboardObservationContext>.fromOpaque($0).takeUnretainedValue().owner }
+                    while case let service = IOIteratorNext(iterator), service != 0 {
+                        var id: UInt64 = 0
+                        if let owner, owner.observation?.terminationIterator == iterator,
+                           IORegistryEntryGetRegistryEntryID(service, &id) == KERN_SUCCESS, id != 0,
+                           !owner.terminatedIDs.contains(id) {
+                            // Prefer recent receipts. Eviction can only retain an
+                            // old journal until it can be safely resolved.
+                            if owner.terminatedIDs.count == NativeMacBookKeyboardBackend.keyboardServiceLimit {
+                                owner.terminatedIDs.removeFirst()
+                            }
+                            owner.terminatedIDs.append(id)
+                        }
+                        IOObjectRelease(service)
+                    }
+                    owner?.scheduleChange()
                 }
             }, Unmanaged.passUnretained(context).toOpaque(), &iterator)
             guard result == KERN_SUCCESS else {
                 if iterator != 0 { IOObjectRelease(iterator) }
                 stopObserving(); return false
             }
+            if notification == kIOTerminatedNotification { observation?.terminationIterator = iterator }
             observation?.iterators.append(iterator)
             while case let service = IOIteratorNext(iterator), service != 0 { IOObjectRelease(service) }
         }
         return true
     }
     private func scheduleChange() {
-        guard !queued else { return }
+        guard !queued, let context = observation?.context else { return }
         queued = true
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
+        DispatchQueue.main.async { [weak self, weak context] in
+            guard let self, let context, observation?.context === context else { return }
             queued = false; change?()
         }
     }
     public func stopObserving() {
-        change = nil
+        change = nil; queued = false
         observation?.close(); observation = nil
     }
     public func diagnosticReport() -> String {

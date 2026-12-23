@@ -31,6 +31,7 @@ enum {
     WMB_POINTING_READY = 16,
 };
 // Diagnostic/codec entry points never connect to the driver or emit input.
+uint64_t wmb_hid_neutral_timestamp(IOHIDDeviceRef device, IOHIDElementRef element);
 uint64_t wmb_driver_version(void);
 uint16_t wmb_client_protocol_version(void);
 bool wmb_hid_element_is_neutral(IOHIDDeviceRef device, IOHIDElementRef element);

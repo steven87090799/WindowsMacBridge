@@ -5,6 +5,48 @@ import HIDProtocol
 @testable import BridgePlatform
 
 @MainActor struct DestinationRuntimeTests {
+    @Test func winTabHasExactlyOneOwnerAndDoesNotCollideWithControlUp() throws {
+        for transportOnly in [true, false] {
+            let context = ApplicationContext(processID: 21, bundleID: "fixture", mode: .macOS)
+            var requested = HIDConfiguration()
+            requested.transportOnly = transportOnly; requested.winTaskViewEnabled = true
+            requested.winRunEnabled = true; requested.printScreenBehavior = .passThrough
+            let wire = HIDBackendClient.captureRequest(for: requested)
+            #expect(wire.winTaskViewEnabled == !transportOnly && wire.winRunEnabled)
+            #expect(wire.printScreenBehavior == .snipping && !wire.screenshotEnabled)
+            var hid = HIDTranslationEngine()
+            _ = hid.register(1)
+            hid.configure(context: context, layoutSupported: true, finderEnabled: false,
+                          winTaskViewEnabled: wire.winTaskViewEnabled, transportOnly: wire.transportOnly)
+            _ = hid.observe(device: 1, page: 7, usage: 0xe2, down: true)
+            _ = hid.observe(device: 1, page: 7, usage: 0x2b, down: true)
+            var output = HIDOutput()
+            _ = hid.render(into: &output)
+            #expect(output.keyCount == 1)
+            let key = try #require(HIDKeyMap.carbon[Int(output.keys[0])])
+            #expect(key == (transportOnly ? 48 : 126))
+            #expect(output.modifiers == (transportOnly ? 4 : 1))
+            if transportOnly {
+                var receiver = KeyboardEventProcessor()
+                receiver.configure(context: context, enabled: true, layoutSupported: true,
+                                   textNavigationEnabled: true, winTaskViewEnabled: true)
+                receiver.reconcileNeutralHardware()
+                for phase: KeyPhase in [.down, .up] {
+                    let result = receiver.processIndependentSource(.init(phase, keyCode: key, modifiers: .option))
+                    #expect(result == .rewrite(keyCode: 126, modifiers: .control, ruleID: "windows.winTab"))
+                }
+                #expect(NativeSessionEmitter.requiresSessionRouting("windows.winTab"))
+                let local = receiver.processIndependentSource(.init(.down, keyCode: 126, modifiers: .control))
+                #expect(local == .rewrite(keyCode: 126, modifiers: .option, ruleID: "text.paragraphUp"))
+                _ = receiver.processIndependentSource(.init(.up, keyCode: 126, modifiers: .control))
+                #expect(receiver.activePressCount == 0)
+            }
+            _ = hid.observe(device: 1, page: 7, usage: 0x2b, down: false)
+            _ = hid.observe(device: 1, page: 7, usage: 0xe2, down: false)
+            _ = hid.render(into: &output)
+            #expect(output.isEmpty)
+        }
+    }
     @Test func completeWindowsOwnershipEnablesDestinationSemanticsOnly() {
         var configuration = EngineConfiguration(); configuration.physicalBackend = .deviceHID
         configuration.keyboardScope = .allKeyboards

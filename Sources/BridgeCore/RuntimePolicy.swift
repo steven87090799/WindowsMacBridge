@@ -40,7 +40,10 @@ public struct RuntimePolicySnapshot: Equatable, Sendable {
         return value
     }
     public var permitsShortcuts: Bool {
-        permitsInput && !input.manualPassThrough
+        Self.permitsShortcuts(for: input)
+    }
+    public static func permitsShortcuts(for input: RuntimePolicyInput) -> Bool {
+        permitsInput(input) && !input.manualPassThrough
     }
     public var permitsPhysicalNormalization: Bool {
         permitsInput && !input.manualPassThrough

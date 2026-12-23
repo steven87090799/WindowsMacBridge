@@ -40,12 +40,12 @@ struct MouseSelectionRewriter {
 
     @discardableResult
     mutating func apply(to event: CGEvent, origin: InputSourceClass,
-                        configuration: EngineConfiguration, active: Bool) -> Bool {
+                        configuration: EngineConfiguration, active: Bool, sourceModifiers: Modifiers? = nil) -> Bool {
         guard Self.handles(event.type), !EventRewriter.isGeneratedByBridge(event) else { return false }
         let pid = event.getIntegerValueField(.eventSourceUnixProcessID)
         let state = event.getIntegerValueField(.eventSourceStateID)
         let effectiveOrigin: InputSourceClass = origin == .virtualPassThrough && pid == 0 && state == 1 &&
-            configuration.destinationSemantics ? .physicalFallback : origin
+            configuration.acceptsDestinationHID ? .physicalFallback : origin
         let existing = presses.firstIndex { $0?.processID == pid && $0?.stateID == state }
         let previous = existing.flatMap { presses[$0] }
         if event.type == .leftMouseDown || event.type == .leftMouseUp {
@@ -54,15 +54,35 @@ struct MouseSelectionRewriter {
 
         let recipient = Int32(truncatingIfNeeded: event.getIntegerValueField(.eventTargetUnixProcessID))
         guard active, configuration.enabled, configuration.sessionActive,
-              allows(effectiveOrigin, configuration: configuration),
-              let context = DestinationSemanticPolicy.context(target: recipient,
+              allows(effectiveOrigin, configuration: configuration) else {
+            if let existing { presses[existing] = nil }
+            return false
+        }
+        let flags = InputEngine.modifiers(event.flags)
+        var shiftForDrag = flags.contains(.shift)
+        if case .remote(let index) = effectiveOrigin, !configuration.inputRouting.producers[index].independentFlags {
+            // Released modifiers must not split a paired mouse-up. Only a new
+            // click needs positive Ctrl evidence from this PID and state ID.
+            if event.type == .leftMouseDown, sourceModifiers != flags { return false }
+            shiftForDrag = shiftForDrag && sourceModifiers?.contains(.shift) == true
+        }
+        // WindowServer can omit the recipient on an intermediate drag. Do
+        // not rewrite that event. Keep the intent only for the same Finder
+        // stream; a later drop still requires positive recipient evidence.
+        if recipient == 0, event.type == .leftMouseDragged, let existing, let previous,
+           previous.target.bundleID == "com.apple.finder", previous.target == configuration.context {
+            if previous.dragModifiers == nil {
+                presses[existing]?.dragModifiers = shiftForDrag ? [.command, .option] : .option
+            }
+            return false
+        }
+        guard let context = DestinationSemanticPolicy.context(target: recipient,
                 foreground: configuration.context, recipients: configuration.recipients),
               context.mode.allowsTranslation, !context.clipboardOnly else {
             if let existing { presses[existing] = nil }
             return false
         }
 
-        let flags = InputEngine.modifiers(event.flags)
         let commandSide: UInt64
         if event.type == .leftMouseDown {
             // Only Ctrl or Ctrl+Shift; preserve Command, Option-drag and other chords.
@@ -90,7 +110,7 @@ struct MouseSelectionRewriter {
             if event.type == .leftMouseDragged, drag == nil {
                 // Windows Ctrl-drag copies; Ctrl+Shift-drag creates a shortcut.
                 // Latch through drop even when the keyboard modifiers release first.
-                drag = flags.contains(.shift) ? [.command, .option] : .option
+                drag = shiftForDrag ? [.command, .option] : .option
                 presses[existing]?.dragModifiers = drag
             }
             if let drag { output = flags.subtracting([.control, .command, .shift]).union(drag) }

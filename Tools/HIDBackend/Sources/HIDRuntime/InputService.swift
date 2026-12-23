@@ -154,8 +154,11 @@ final class InputService: NSObject, NSXPCListenerDelegate {
         }
         func stop(withReply reply: @escaping () -> Void) {
             DispatchQueue.main.async { [weak self] in
-                guard let self, let service, service.connection === connection else { reply(); return }
-                service.capture.stop(completion: reply)
+                guard let self, let service, let connection, service.connection === connection else {
+                    self?.connection?.invalidate()
+                    return
+                }
+                if !service.capture.stop(completion: reply) { connection.invalidate() }
             }
         }
         func requestInputAccess(withReply reply: @escaping (Bool) -> Void) {

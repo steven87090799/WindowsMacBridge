@@ -15,15 +15,24 @@ import BridgeCore
     var inventoryReads = 0, observationAttempts = 0
     var keysNeutral = true
     var change: (@MainActor () -> Void)?
+    var beforeInventory: ((Int) -> Void)?
     func services() -> [MacBookKeyboardService]? {
         inventoryReads += 1
+        beforeInventory?(inventoryReads)
         return inventoryAvailable ? rows : nil
     }
-    func write(_ mapping: [NativeKeyMapping], serviceID: UInt64) -> Bool {
+    var removed = Set<UInt64>()
+    func confirmedRemoved(serviceID: UInt64) -> Bool { removed.contains(serviceID) }
+    var beforeWrite: (() -> Void)?
+    func write(_ mapping: [NativeKeyMapping], replacing service: MacBookKeyboardService) -> MacBookMappingWrite {
+        let serviceID = service.identity.registryID
+        beforeWrite?()
+        guard rows.first(where: { $0.identity.registryID == serviceID }) == service else { return .conflict }
+        guard keysNeutral else { return .modifiersHeld }
         writes.append((serviceID, mapping))
-        guard acceptWrite, let i = rows.firstIndex(where: { $0.identity.registryID == serviceID }) else { return false }
+        guard acceptWrite, let i = rows.firstIndex(where: { $0.identity.registryID == serviceID }) else { return .rejected }
         if !lieAboutWrite { rows[i].userMapping = mapping }
-        return true
+        return .submitted
     }
     func observeChanges(_ action: @escaping @MainActor () -> Void) -> Bool {
         observationAttempts += 1
@@ -34,6 +43,115 @@ import BridgeCore
 }
 
 @MainActor struct MacBookKeyboardMapperTests {
+    @Test func stickyPowerDoesNotPreventApplyRestoreOrResumeAfterUnlock() {
+        let (name, defaults) = defaults(), backend = KeyboardBackendFixture()
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(name + ".journal")
+        defer { defaults.removePersistentDomain(forName: name); try? FileManager.default.removeItem(at: url) }
+        let mapper = MacBookKeyboardMapper(backend: backend, defaults: defaults, journalURL: url)
+        backend.keysNeutral = HardwareModifierGate.isNeutral(flags: []) { $0 == 127 || $0 == 57 || $0 == 8 }
+        for cycle in 1...4 {
+            mapper.configure(enabled: true, sessionActive: true)
+            #expect(mapper.status.mappedDevices == 1 && !mapper.status.awaitingNeutral)
+            #expect(backend.rows[0].userMapping == MacBookFnControlMapping.swap)
+            mapper.configure(enabled: true, sessionActive: false)
+            #expect(!mapper.status.restorePending && !mapper.status.awaitingNeutral)
+            #expect(backend.rows[0].userMapping == [] && backend.writes.count == 2 * cycle)
+        }
+        mapper.stop()
+    }
+
+    @Test func finalModifierRaceRetriesBothDirectionsWithoutReadingInventoryWhileHeld() {
+        let (name, defaults) = defaults(), backend = KeyboardBackendFixture()
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(name + ".journal")
+        defer { defaults.removePersistentDomain(forName: name); try? FileManager.default.removeItem(at: url) }
+        let mapper = MacBookKeyboardMapper(backend: backend, defaults: defaults, journalURL: url)
+        for enable in [true, false] {
+            let before = backend.writes.count
+            backend.beforeWrite = { [weak backend] in
+                backend?.keysNeutral = false
+                backend?.beforeWrite = nil
+            }
+            mapper.configure(enabled: enable)
+            #expect(mapper.status.awaitingNeutral)
+            #expect(mapper.status.restorePending == !enable)
+            let reads = backend.inventoryReads
+            for _ in 0..<100 { mapper.retryAfterModifierRelease() }
+            #expect(backend.inventoryReads == reads && backend.writes.count == before)
+            backend.keysNeutral = true
+            mapper.retryAfterModifierRelease()
+            #expect(!mapper.status.awaitingNeutral && !mapper.status.restorePending)
+            #expect(backend.writes.count == before + 1)
+            #expect(backend.rows[0].userMapping == (enable ? MacBookFnControlMapping.swap : []))
+        }
+        mapper.stop()
+    }
+
+    @Test func delayedReleaseNeverReappliesACancelledSwap() {
+        let (name, defaults) = defaults(), backend = KeyboardBackendFixture()
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(name + ".journal")
+        defer { defaults.removePersistentDomain(forName: name); try? FileManager.default.removeItem(at: url) }
+        let mapper = MacBookKeyboardMapper(backend: backend, defaults: defaults, journalURL: url)
+        backend.keysNeutral = false
+        mapper.configure(enabled: true)
+        #expect(mapper.status.awaitingNeutral)
+        mapper.configure(enabled: false)
+        backend.keysNeutral = true
+        mapper.retryAfterModifierRelease()
+        #expect(!mapper.status.awaitingNeutral && backend.writes.isEmpty)
+    }
+
+    @Test(arguments: [0, 1, 2])
+    func concurrentInputOrMappingChangePreventsStaleWrite(change: Int) {
+        let (name, defaults) = defaults(), backend = KeyboardBackendFixture()
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(name + ".journal")
+        defer { defaults.removePersistentDomain(forName: name); try? FileManager.default.removeItem(at: url) }
+        let mapper = MacBookKeyboardMapper(backend: backend, defaults: defaults, journalURL: url)
+        backend.beforeInventory = { [weak backend] read in
+            guard read == 2, let backend else { return }
+            if change == 0 { backend.rows[0].userMapping = [.init(4, 5)] }
+            if change == 1 { backend.rows[0].modifierMapping = [.init(4, 5)] }
+            if change == 2 { backend.keysNeutral = false }
+        }
+        mapper.configure(enabled: true)
+        #expect(backend.writes.isEmpty && mapper.status.issue != nil)
+    }
+    @Test func finalPreconditionConflictNeverRollsBackAnExternalSwap() {
+        let (name, defaults) = defaults(), backend = KeyboardBackendFixture()
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(name + ".journal")
+        defer { defaults.removePersistentDomain(forName: name); try? FileManager.default.removeItem(at: url) }
+        let mapper = MacBookKeyboardMapper(backend: backend, defaults: defaults, journalURL: url)
+        backend.beforeWrite = { [weak backend] in
+            backend?.rows[0].userMapping = MacBookFnControlMapping.swap
+            backend?.beforeWrite = nil
+        }
+        mapper.configure(enabled: true)
+        #expect(mapper.status.issue != nil && mapper.status.mappedDevices == 0)
+        mapper.stop()
+        #expect(backend.writes.isEmpty && backend.rows[0].userMapping == MacBookFnControlMapping.swap)
+        #expect(PrivateMappingJournal.isMissing(url))
+    }
+
+    @Test func unknownBootAndCorruptFilePreserveAndRecoverFromTheVerifiedMirror() throws {
+        let (name, defaults) = defaults(), backend = KeyboardBackendFixture()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+        let url = root.appendingPathComponent("journal")
+        defer { defaults.removePersistentDomain(forName: name); try? FileManager.default.removeItem(at: root) }
+        let mapper = MacBookKeyboardMapper(backend: backend, defaults: defaults, journalURL: url)
+        mapper.configure(enabled: true)
+        let mirror = try #require(defaults.data(forKey: "macbook.fnControl.journal.v1"))
+        let corrupt = Data("bad".utf8)
+        #expect(PrivateMappingJournal.write(corrupt, to: url))
+        let originalBoot = backend.bootID
+        backend.bootID = ""
+        let restarted = MacBookKeyboardMapper(backend: backend, defaults: defaults, journalURL: url)
+        restarted.configure(enabled: false)
+        #expect(restarted.status.restorePending && PrivateMappingJournal.load(url) == corrupt)
+        #expect(defaults.data(forKey: "macbook.fnControl.journal.v1") == mirror)
+        backend.bootID = originalBoot
+        restarted.refresh()
+        #expect(!restarted.status.restorePending && backend.rows[0].userMapping == [])
+        #expect(PrivateMappingJournal.load(url.appendingPathExtension("unreadable")) == corrupt)
+    }
     @Test func releasingNativeBackendWithoutStopReleasesItsNotificationContext() {
         for _ in 0..<20 {
             var backend: NativeMacBookKeyboardBackend? = NativeMacBookKeyboardBackend()
@@ -379,6 +497,8 @@ import BridgeCore
         let mapper = MacBookKeyboardMapper(backend: backend, defaults: defaults, journalURL: FileManager.default.temporaryDirectory.appendingPathComponent(name + ".journal"))
         mapper.configure(enabled: true)
         backend.rows = []; backend.change?()
+        #expect(mapper.status.restorePending && defaults.object(forKey: "macbook.fnControl.journal.v1") != nil)
+        backend.removed.insert(1); backend.change?()
         #expect(mapper.status.mappedDevices == 0 && defaults.object(forKey: "macbook.fnControl.journal.v1") == nil)
         var reconnected = original; reconnected.identity.registryID = 3
         backend.rows = [reconnected]; backend.change?()

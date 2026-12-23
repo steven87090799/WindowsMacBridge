@@ -8,6 +8,7 @@ struct FocusedWindowTarget: @unchecked Sendable {
     let processID: Int32
     let window: AXUIElement
     let work = SourceWorkGate()
+    var finder: FinderActionTarget?
 
     static func read(from application: AXUIElement) -> AXUIElement? {
         var value: CFTypeRef?
@@ -44,12 +45,21 @@ struct FocusedWindowTarget: @unchecked Sendable {
     private var registration: Registration?
     private var revision: UInt64 = 0
     private var reading = false
+    private var finder = false
+    private var attempts = 0
+    private var retry: Task<Void, Never>?
     private let onChange: @MainActor (FocusedWindowTarget?) -> Void
 
     init(onChange: @escaping @MainActor (FocusedWindowTarget?) -> Void) { self.onChange = onChange }
 
-    func follow(processID: Int32) {
-        guard self.processID != processID else { return }
+    func follow(processID: Int32, finder: Bool = false) {
+        guard self.processID != processID || self.finder != finder else {
+            if processID > 0, registration == nil, retry == nil, !reading {
+                attempts = 0; refresh()
+            }
+            return
+        }
+        self.finder = finder
         self.processID = processID
         registration?.stop()
         registration = nil
@@ -64,8 +74,15 @@ struct FocusedWindowTarget: @unchecked Sendable {
     }
 
     private func invalidateTarget() {
+        retry?.cancel(); retry = nil; attempts = 0
         revision &+= 1
         onChange(nil)
+    }
+
+    func refreshAfterInput() {
+        guard processID > 0 else { return }
+        invalidateTarget()
+        refresh()
     }
 
     private func focusChanged(_ relay: Relay) {
@@ -77,13 +94,16 @@ struct FocusedWindowTarget: @unchecked Sendable {
     private func refresh() {
         guard processID > 0, !reading else { return }
         reading = true
-        let pid = processID, expected = revision
+        let pid = processID, expected = revision, trackFinder = finder
         let existing = registration, relay = existing?.relay ?? Relay(self)
         Task { [weak self] in
             let (candidate, window) = await Task.detached(priority: .userInitiated) {
-                let candidate = existing ?? Self.register(processID: pid, relay: relay)
+                let candidate = existing ?? Self.register(processID: pid, relay: relay, finder: trackFinder)
                 let window = candidate.flatMap { FocusedWindowTarget.read(from: $0.application) }
-                return (candidate, window.map { FocusedWindowTarget(processID: pid, window: $0) })
+                return (candidate, window.map { element in
+                    FocusedWindowTarget(processID: pid, window: element,
+                        finder: trackFinder ? FinderActionTarget.capture(pid: pid, window: element)?.target : nil)
+                })
             }.value
             guard let self else { return }
             reading = false
@@ -93,10 +113,19 @@ struct FocusedWindowTarget: @unchecked Sendable {
                 registration?.start()
             }
             onChange(window)
+            if (candidate == nil || window == nil || (trackFinder && window?.finder == nil)), attempts < 3 {
+                let delay = [150, 500, 1500][attempts]
+                attempts += 1
+                retry = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(delay))
+                    guard let self, !Task.isCancelled, revision == expected else { return }
+                    retry = nil; refresh()
+                }
+            }
         }
     }
 
-    nonisolated private static func register(processID: Int32, relay: Relay) -> Registration? {
+    nonisolated private static func register(processID: Int32, relay: Relay, finder: Bool) -> Registration? {
         let application = AXUIElementCreateApplication(processID)
         AXUIElementSetMessagingTimeout(application, 0.05)
         var observer: AXObserver?
@@ -107,6 +136,13 @@ struct FocusedWindowTarget: @unchecked Sendable {
         }, &observer) == .success, let observer,
               AXObserverAddNotification(observer, application, kAXFocusedWindowChangedNotification as CFString,
                                         Unmanaged.passUnretained(relay).toOpaque()) == .success else { return nil }
+        if finder {
+            for name in [kAXFocusedUIElementChangedNotification, kAXSelectedChildrenChangedNotification,
+                         kAXSelectedRowsChangedNotification, kAXTitleChangedNotification, kAXLayoutChangedNotification] {
+                _ = AXObserverAddNotification(observer, application, name as CFString,
+                                              Unmanaged.passUnretained(relay).toOpaque())
+            }
+        }
         return Registration(application: application, observer: observer, relay: relay)
     }
 }

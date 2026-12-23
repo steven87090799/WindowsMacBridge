@@ -57,7 +57,17 @@ import Darwin
             isArmed = true
             try input.fileHandleForReading.close()
             if let token = launch.token {
-                try Data("ready".utf8).write(to: directory.appendingPathComponent("ready-" + token), options: .atomic)
+                let pending = directory.appendingPathComponent("await-" + token)
+                let ready = directory.appendingPathComponent("ready-" + token)
+                var ticket = stat()
+                guard lstat(pending.path, &ticket) == 0, ticket.st_uid == geteuid(), ticket.st_nlink == 1,
+                      ticket.st_mode & S_IFMT == S_IFREG, ticket.st_mode & 0o077 == 0, ticket.st_size == 0,
+                      renamex_np(pending.path, ready.path, UInt32(RENAME_EXCL)) == 0 else {
+                    // The new monitor is already alive. A missed acknowledgment
+                    // must neither disarm it nor request another App launch.
+                    startupIssue = "App 已開啟，自動恢復程序已啟動。前次啟動回條已逾期或無法送達，不會重複啟動。"
+                    return
+                }
             }
         } catch {
             isArmed = false
@@ -78,7 +88,7 @@ import Darwin
         noticePresented = true
         let alert = NSAlert()
         if let startupIssue {
-            alert.messageText = "WindowsMacBridge 自動恢復尚未就緒"
+            alert.messageText = isArmed ? "WindowsMacBridge 啟動回條未確認" : "WindowsMacBridge 自動恢復尚未就緒"
             alert.informativeText = startupIssue
             alert.alertStyle = .warning
         } else {

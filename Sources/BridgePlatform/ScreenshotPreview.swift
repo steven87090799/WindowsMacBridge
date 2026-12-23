@@ -9,8 +9,18 @@ public struct ScreenshotPreview: Sendable {
     public let thumbnailPNG: Data
     public let sourceURL: URL
     public let ownsSourceFile: Bool
+    let identity: ScreenshotFileIdentity?
     public init(thumbnailPNG: Data, sourceURL: URL, ownsSourceFile: Bool) {
-        self.thumbnailPNG = thumbnailPNG; self.sourceURL = sourceURL; self.ownsSourceFile = ownsSourceFile
+        self.init(thumbnailPNG: thumbnailPNG, sourceURL: sourceURL,
+                  ownsSourceFile: ownsSourceFile, identity: ScreenshotFileIdentity(sourceURL))
+    }
+    init(thumbnailPNG: Data, sourceURL: URL, ownsSourceFile: Bool, identity: ScreenshotFileIdentity?) {
+        self.thumbnailPNG = thumbnailPNG; self.sourceURL = sourceURL
+        self.ownsSourceFile = ownsSourceFile; self.identity = identity
+    }
+    public var isCurrent: Bool { identity != nil && identity == ScreenshotFileIdentity(sourceURL) }
+    public func discardTemporaryOriginal() {
+        if ownsSourceFile { identity?.discard(at: sourceURL) }
     }
 }
 

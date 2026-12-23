@@ -37,7 +37,7 @@ private final class TestInputSources: InputSourceProviding {
         controller = GuardController(inputSources: sources,
             selectionStore: GuardSelectionStore(defaults: defaults), isEnabled: enabled,
             preferences: defaults, metrics: DiagnosticMetrics(defaults: defaults), log: { _ in },
-            secureInputEnabled: { sources.secure },
+            observesSystem: false, secureInputEnabled: { sources.secure },
             secureRecoveryDelays: secureRecoveryDelays ?? GuardController.Configuration.secureInputPollDelaysSeconds.map(Double.init))
         // No native selection is permitted; every read/select uses test metadata.
         controller.selectionAllowed = { false }
@@ -60,6 +60,46 @@ private final class TestInputSources: InputSourceProviding {
 }
 
 @MainActor @Suite(.serialized) struct GuardControllerIntentTests {
+    @Test func twoIndependentHotkeyPressesSurviveOneWakeButARepeatDoesNot() {
+        var queue = HotkeyPressQueue()
+        let wakeups = [true, true, false, true].map { queue.observe(pressed: $0) }
+        #expect(wakeups == [true, false, false, false])
+        #expect(queue.pending == 2)
+        let delivered = queue.takeBatch()
+        #expect(delivered.count == 2 && !delivered.overflow)
+        #expect(queue.pending == 0)
+        queue.invalidate()
+        let next = queue.observe(pressed: true)
+        #expect(next)
+        queue.invalidate(resetHeld: false)
+        let stale = queue.takeBatch()
+        let repeatWake = queue.observe(pressed: true)
+        #expect(stale.count == 0 && !repeatWake && stale.revision != delivered.revision)
+    }
+    @Test func overflowAndReentrantPressRemainBoundedBySeparateWakes() {
+        var queue = HotkeyPressQueue()
+        for _ in 0..<20 {
+            _ = queue.observe(pressed: true)
+            _ = queue.observe(pressed: false)
+        }
+        let first = queue.takeBatch()
+        #expect(first.count == 16 && first.overflow)
+        let next = queue.observe(pressed: true)
+        #expect(next)
+        let second = queue.takeBatch()
+        #expect(second.count == 1 && !second.overflow)
+        queue.invalidate()
+        #expect(queue.revision != second.revision)
+    }
+    @Test func delayedSelectionEchoDoesNotFoldTheSecondHotkeyIntoTheFirst() {
+        let fixture = GuardFixture(enabled: false); defer { fixture.close() }
+        fixture.start()
+        fixture.sources.applySelection = false
+        fixture.controller.toggleDesiredSource()
+        #expect(fixture.controller.desired == .abc)
+        fixture.controller.toggleDesiredSource()
+        #expect(fixture.controller.desired == .vChewing)
+    }
     @Test func discoveryBeforeNotificationCompletesExactlyOnce() {
         let fixture = GuardFixture(); defer { fixture.close() }
         fixture.start()
@@ -193,7 +233,7 @@ private final class TestInputSources: InputSourceProviding {
 
     @Test func localAppSwitchReschedulesCancelledCorrection() async throws {
         let fixture = GuardFixture(); defer { fixture.close() }
-        let coordinator = InputSourceCoordinator(controller: fixture.controller)
+        let coordinator = InputSourceCoordinator(controller: fixture.controller, defaults: fixture.defaults)
         defer { coordinator.stop() }
         coordinator.liveSelectionAllowed = { true }
         var policy = RuntimePolicyCoordinator()

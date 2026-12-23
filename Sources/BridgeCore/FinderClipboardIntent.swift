@@ -13,5 +13,6 @@ public final class FinderClipboardIntent: @unchecked Sendable {
     public func beginCut() -> UInt64 { WMBClipboardIntentCut(storage) }
     public var pending: UInt64 { WMBClipboardIntentPending(storage) }
     public func isCurrent(_ ticket: UInt64) -> Bool { WMBClipboardIntentIsCurrent(storage, ticket) }
-    public func finish(_ ticket: UInt64) { WMBClipboardIntentFinish(storage, ticket) }
+    public func consume(_ ticket: UInt64) -> Bool { WMBClipboardIntentFinish(storage, ticket) }
+    public func finish(_ ticket: UInt64) { _ = consume(ticket) }
 }

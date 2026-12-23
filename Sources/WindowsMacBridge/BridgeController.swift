@@ -18,6 +18,27 @@ import IOKit.hid
     @Published var sourceLog = ""
     @Published var status = EngineStatus()
     @Published var context = ApplicationContext()
+    private var foreground = ApplicationContext()
+    private var chromePassThrough: ChromeRemotePassThrough? {
+        didSet { if oldValue != chromePassThrough { onStatusChange?() } }
+    }
+    var chromePassThroughActive: Bool { chromePassThrough != nil }
+    var canStartChromePassThrough: Bool {
+        policy.current?.permitsShortcuts == true &&
+            ChromeRemotePassThrough(foreground: foreground, uptime: ProcessInfo.processInfo.systemUptime) != nil
+    }
+    func toggleChromePassThrough() {
+        if chromePassThroughActive {
+            chromePassThrough = nil
+        } else {
+            guard canStartChromePassThrough, currentApplicationContext() == foreground else {
+                refreshApplication()
+                return
+            }
+            chromePassThrough = ChromeRemotePassThrough(foreground: foreground, uptime: ProcessInfo.processInfo.systemUptime)
+        }
+        refreshApplication()
+    }
     @Published var settings: BridgeSettings
     @Published var layoutID = "unknown"
     @Published var layoutSupported = false
@@ -29,8 +50,15 @@ import IOKit.hid
     @Published var recoveryProtectionIssue: String?
     @Published var presetNotice: String?
     var bundledInstallerAvailable: Bool { BundledBackendInstaller.available }
-    var backgroundInstallationNeeded: Bool { settings.usesHID && BundledBackendInstaller.needsInstallation }
+    var distributionSupportsSetup: Bool { BundledBackendInstaller.distributionSupportsSetup }
+    var backgroundInstallationNeeded: Bool {
+        settings.usesHID && (installationRecoveryPending || removalRecoveryPending || BundledBackendInstaller.needsInstallation)
+    }
+    @Published private(set) var removalRecoveryPending = false
     @Published private(set) var driverApprovalNotice: String?
+    @Published private(set) var removalNotice: String?
+    @Published private(set) var removalInProgress = false
+    private var awaitingReleaseForRemoval = false
     @Published private(set) var driverApprovalLaunched = false
     private let driverActivation = DriverActivationLauncher()
     private var driverRegistered = false
@@ -65,6 +93,7 @@ import IOKit.hid
     @Published var remoteSources: [RemoteSourceStatus] = []
     @Published private(set) var calibrationStatus = RemoteCalibrationStatus()
     @Published private(set) var remotePreferenceNotice: String?
+    @Published private(set) var devicePreferenceNotice: String?
     @Published private(set) var permissionChecklist = PermissionChecklistState()
     var permissions: PermissionSnapshot { permissionChecklist.verified }
     var keyboardPermissionRestartSuggested: Bool {
@@ -76,23 +105,33 @@ import IOKit.hid
     @Published private(set) var permissionRelaunchPending = false
     @Published private(set) var permissionRelaunchNotice: String?
     func restartForPermissions() {
-        guard !permissionRelaunchPending else { return }
-        do {
-            try PermissionRelauncher.start()
-            permissionRelaunchPending = true
-            // The existing termination handler stops capture, invalidates old
-            // screenshot work and restores this App's keyboard mapping.
-            NSApp.terminate(nil)
-        } catch { permissionRelaunchNotice = error.localizedDescription }
+        guard !permissionRelaunchPending, !terminating else { return }
+        permissionRelaunchPending = true; permissionRelaunchNotice = nil
+        NSApp.terminate(nil)
+    }
+    func confirmTermination() -> Bool {
+        guard permissionRelaunchPending else { return true }
+        do { try PermissionRelauncher.start(); permissionRelaunchPending = false; return true }
+        catch {
+            permissionRelaunchNotice = error.localizedDescription
+            cancelTermination()
+            return false
+        }
     }
     var inputMonitoringVerification: PermissionVerification {
         let main = permissionChecklist.verification(for: [.listening])
         guard main == .granted, settings.usesHID else { return main }
-        return hid?.hasFreshVerifiedStatus == true ? PermissionVerification(verifiedGrant: hid?.status.permissions) : backgroundInputVerification
+        if backgroundProbeID != nil { return .awaitingVerification }
+        if let hid, hid.hasFreshVerifiedStatus, let time = hid.verifiedStatusAt, time > (backgroundVerifiedAt ?? 0) {
+            return PermissionVerification(verifiedGrant: hid.status.permissions)
+        }
+        guard let time = backgroundVerifiedAt, ProcessInfo.processInfo.systemUptime - time < 30 else { return .unchecked }
+        return backgroundInputVerification
     }
     @Published private(set) var backgroundInputVerification = PermissionVerification.unchecked
     @Published private(set) var backgroundInputNotice: String?
-    private var backgroundInputCheckPending = false
+    private var backgroundProbeID: UUID?
+    private var backgroundVerifiedAt: TimeInterval?
     @Published private(set) var driverVerification = PermissionVerification.unchecked
     private var driverCheckTask: Task<Void, Never>?
     private var driverNeedsVerification = true
@@ -101,7 +140,8 @@ import IOKit.hid
     private let engine = InputEngine()
     private let remoteRegistry = RemoteSourceRegistry()
     private var lastEngineConfiguration: EngineConfiguration?
-    private var recipientContexts: [Int32: ApplicationContext] = [:]
+    private var recipientIndex = RecipientContextIndex()
+    private var recipientContexts: [Int32: ApplicationContext] { recipientIndex.entries }
     private var recipientOverrides: [String: ApplicationMode] = [:]
     private lazy var calibration = RemoteCalibrationCoordinator(inbox: engine.calibrationInbox)
     /// Active HID client plus any client still retiring its capture lease.
@@ -139,17 +179,18 @@ import IOKit.hid
     }
     private var receivingTapReady: Bool { status.tapActive && status.fault == nil }
     var isOperating: Bool {
-        guard !terminating, settings.enabled, !paused, !status.emergencyPaused, permissions.keyboardControlGranted, permissions.listening,
+        guard !terminating, !hidSlot.releasePending, settings.enabled, !paused, !status.emergencyPaused, permissions.keyboardControlGranted, permissions.listening,
               sessionActive, !status.secureInput, !status.manualPassThrough else { return false }
         if settings.usesHID {
             return hidStatus.permissions && hidStatus.driverReady && hidStatus.capturedDevices > 0 &&
                 (!hidUsesReceivingTap || receivingTapReady)
         }
-        return status.tapActive && status.fault == nil && status.backendIssue == nil && !status.awaitingNeutral
+        return status.tapActive && status.fault == nil && status.backendIssue == nil && !status.awaitingNeutral &&
+            !macBookKeyboardStatus.awaitingNeutral
     }
     var paused: Bool { pausedUntilRestart || (pauseUntil.map { $0 > Date() } ?? false) }
     var summary: String {
-        if terminating { return "正在還原鍵盤並結束；請放開所有按鍵" }
+        if terminating { return "正在還原鍵盤並結束，請放開修飾鍵" }
         // Reopening the App does not resume recovery; only the explicit install action does.
         if settings.isAdvancedModeEnabled && installationRecoveryPending { return "背景元件更新中斷。請在進階設定執行「安裝進階背景元件」並依復原提示操作。" }
         if let configurationError { return configurationError }
@@ -174,16 +215,22 @@ import IOKit.hid
         if let fault = status.fault { return fault }
         if !sessionActive { return "Session 暫停" }
         if status.secureInput { return "Secure Input — 原樣通過" }
+        if status.modifierWaitTimedOut { return "仍偵測到修飾鍵按下，請放開後重新檢查鍵盤" }
+        if macBookKeyboardStatus.awaitingNeutral { return "等待修飾鍵放開，Fn／Ctrl 映射尚未完成" }
         if !context.mode.allowsTranslation { return context.mode.title }
         if !layoutSupported { return "基本複製貼上：ON（此輸入來源未啟用延伸規則）" }
         if !status.tapActive { return "Event Tap 尚未啟用" }
-        if status.awaitingNeutral { return "請放開所有按鍵" }
+        if status.awaitingNeutral { return "請放開 Fn、Ctrl、Shift、Option 和 Command" }
         return "Windows Mode：ON"
     }
 
     init() {
         installationRecoveryPending = FileManager.default.fileExists(atPath: HIDService.root + "/.install-recovery")
         settings = store.settings
+        removalRecoveryPending = FileManager.default.fileExists(atPath: HIDService.root + "/.remove-recovery")
+        if removalRecoveryPending {
+            removalNotice = "偵測到中斷的移除，請從完整正式版的進階設定再按移除以復原或完成清理。"
+        }
         refreshPermissions()
         configurationError = store.errorMessage
         do { registry = try ApplicationRegistry() }
@@ -191,6 +238,18 @@ import IOKit.hid
     }
     func start() {
         guard !running else { return }
+        screenshot.onChange = { [weak self] status in
+            if self?.screenshotStatus != status { self?.screenshotStatus = status }
+        }
+        screenshot.onPreviewReady = { [weak self] preview in
+            guard let self else { return false }
+            if self.screenshotPreview == nil { self.screenshotPreview = ScreenshotThumbnailPresenter() }
+            return self.screenshotPreview?.present(preview) == true
+        }
+        screenshot.onDismissPreview = { [weak self] in self?.screenshotPreview?.dismiss() }
+        screenshot.start(enabled: false)
+        engine.bindScreenshotFocus(to: screenshot)
+        engine.setScreenshotHandler { [weak self] kind, source in self?.screenshot.requestCapture(kind, source: source) }
         running = true
         macBookKeyboard.onChange = { [weak self] status in
             guard let self else { return }
@@ -211,7 +270,8 @@ import IOKit.hid
         }
         inputSources.liveSelectionAllowed = { [weak self] in
             guard let self else { return false }
-            return sourceSuspension(for: currentApplicationContext()) == nil
+            let live = currentApplicationContext()
+            return sourceSuspension(for: live == foreground ? context : live) == nil
         }
         refreshRecipientContexts()
         refreshApplication()
@@ -226,16 +286,23 @@ import IOKit.hid
             }
         }
         for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
+            let isExit = name == NSWorkspace.didTerminateApplicationNotification
             observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
-                guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
-                let pid = app.processIdentifier
+                let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                let pid = app?.processIdentifier ?? -1
                 MainActor.assumeIsolated {
-                    guard let self, self.running, pid > 0 else { return }
+                    guard let self, self.running else { return }
+                    guard pid > 0 else {
+                        if isExit && self.recipientIndex.reviewAfterUnknownExit(recheck: self.liveRecipient) {
+                            self.publish()
+                        }
+                        return
+                    }
                     // Resolve the current occupant, never trust an old termination for a reused PID.
                     if let live = NSRunningApplication(processIdentifier: pid), !live.isTerminated {
-                        self.recipientContexts[pid] = self.applicationContext(live)
+                        self.updateRecipient(pid, with: self.applicationContext(live))
                         self.remoteRegistry.applicationLaunched(pid, path: live.executableURL?.path)
-                    } else { self.recipientContexts.removeValue(forKey: pid) }
+                    } else { self.updateRecipient(pid, with: nil) }
                     if self.context.processID == pid { self.refreshApplication() }
                     else { self.publish() }
                 }
@@ -248,17 +315,6 @@ import IOKit.hid
         observe(center, NSWorkspace.sessionDidResignActiveNotification) { $0.setSuspended(.inactiveSession, true) }
         observe(center, NSWorkspace.sessionDidBecomeActiveNotification) { $0.setSuspended(.inactiveSession, false) }
         inputSources.start()
-        screenshot.onChange = { [weak self] status in
-            if self?.screenshotStatus != status { self?.screenshotStatus = status }
-        }
-        screenshot.onPreviewReady = { [weak self] preview in
-            guard let self else { return false }
-            if self.screenshotPreview == nil { self.screenshotPreview = ScreenshotThumbnailPresenter() }
-            return self.screenshotPreview?.present(preview) == true
-        }
-        screenshot.onDismissPreview = { [weak self] in self?.screenshotPreview?.dismiss() }
-        screenshot.start(enabled: false)
-        engine.setScreenshotHandler { [weak self] kind, source in self?.screenshot.requestCapture(kind, source: source) }
         remoteRegistry.onChange = { [weak self] in
             guard let self else { return }
             if self.remoteSources != self.remoteRegistry.statuses { self.remoteSources = self.remoteRegistry.statuses }
@@ -267,18 +323,21 @@ import IOKit.hid
         observe(center, NSWorkspace.didTerminateApplicationNotification) { $0.remoteRegistry.maintain([]) }
         refreshPermissions()
         engine.setActivityHandler { [weak self] in self?.tick(inputActivity: true) }
-        hidSlot.onOwnershipChange = { [weak self] in self?.tick() }
+        hidSlot.onOwnershipChange = { [weak self] in
+            self?.tick()
+            self?.continueRemovalIfReleased()
+        }
         engine.start()
         publish()
         updateRuntimeTimer()
     }
     private func updateRuntimeTimer() {
         guard running, let snapshot = policy.current else { return }
-        // Calibration expiry is uptime-based; convert it so one one-shot timer covers all deadlines.
-        let calibrationExpiry = calibration.status.deadline.map {
+        // Reuse the same one-shot timer for both monotonic deadlines.
+        let uptimeExpiry = [calibration.status.deadline, chromePassThrough?.deadline].compactMap { $0 }.min().map {
             ((Date().timeIntervalSince1970 + max(0, $0 - ProcessInfo.processInfo.systemUptime)) * 100).rounded(.up) / 100
         }
-        let deadline = ([pauseUntil, debugUntil].compactMap { $0?.timeIntervalSince1970 } + [calibrationExpiry].compactMap { $0 }).min()
+        let deadline = ([pauseUntil, debugUntil].compactMap { $0?.timeIntervalSince1970 } + [uptimeExpiry].compactMap { $0 }).min()
         let plan = RuntimeWakePlan.make(input: snapshot.input,
                                         awaitingMappingNeutral: macBookKeyboardStatus.awaitingNeutral,
                                         deadline: deadline)
@@ -309,16 +368,27 @@ import IOKit.hid
         publish()
     }
     func restoreNativeMappingForTermination() async -> Bool {
+        await screenshot.drainForTermination()
         let restored = await macBookKeyboard.restoreForTermination()
         macBookKeyboardStatus = macBookKeyboard.status
         return restored
     }
+    func waitForInputRelease() async -> Bool {
+        publish()
+        return await hidSlot.waitForTermination { engine.hasDrainedInput }
+    }
+    func finishInputThread() async {
+        await engine.stopAndWait()
+    }
     func cancelTermination() {
+        permissionRelaunchPending = false
         terminating = false
         publish()
     }
     func stop() {
         running = false
+        chromePassThrough = nil
+        retirePermissionProbe()
         driverActivation.stop()
         driverCheckTask?.cancel(); driverCheckTask = nil
         remoteRegistry.configure(active: false, preferences: settings.remoteSources)
@@ -347,16 +417,9 @@ import IOKit.hid
         if !inputActivity || !observations.isEmpty { remoteRegistry.maintain(observations: observations) }
         var recipientsChanged = false
         for pid in engine.recipientInbox.take() {
-            if let app = NSRunningApplication(processIdentifier: pid),
-               let value = applicationContext(app), value.processID == pid {
-                if recipientContexts[pid] != value { recipientContexts[pid] = value; recipientsChanged = true }
-            } else {
-                if recipientContexts.removeValue(forKey: pid) != nil { recipientsChanged = true }
-            }
+            if updateRecipient(pid, with: liveRecipient(pid)) { recipientsChanged = true }
         }
         if !inputActivity || !observations.isEmpty { screenshot.applyInputRouting(remoteRegistry.snapshot) }
-        // Reuse the existing lifecycle tick only while a mapping mutation is waiting.
-        if macBookKeyboardStatus.awaitingNeutral { refreshMacBookKeyboard() }
         let previousStatus = status
         let previousAccessibility = status.accessibility
         let previousPosting = status.postAccess
@@ -390,10 +453,15 @@ import IOKit.hid
             pausedUntilRestart = true; pauseUntil = nil; publish()
         }
         lastEmergency = status.emergencyPaused
-        if !inputActivity || recipientsChanged || previousStatus.manualPassThrough != next.manualPassThrough ||
+        if !inputActivity || macBookKeyboardStatus.awaitingNeutral || calibration.status.phase == .waiting || recipientsChanged || previousStatus.manualPassThrough != next.manualPassThrough ||
             previousStatus.secureInput != next.secureInput || previousStatus.emergencyPaused != next.emergencyPaused ||
             previousAccessibility != next.accessibility || previousPosting != next.postAccess || previousListening != next.listenAccess {
             publish()
+        }
+        // Re-evaluate session, authorization and ownership before retrying a
+        // delayed write. The native backend checks again at the actual setter.
+        if sessionActive && !terminating && macBookKeyboardStatus.awaitingNeutral {
+            macBookKeyboard.retryAfterModifierRelease()
         }
         if changed { onStatusChange?() }
     }
@@ -411,17 +479,25 @@ import IOKit.hid
     private func applicationContext(_ app: NSRunningApplication) -> ApplicationContext? {
         RunningApplicationSnapshot.context(for: app, registry: registry, overrides: settings.overrides)
     }
+    private func liveRecipient(_ pid: Int32) -> ApplicationContext? {
+        guard let app = NSRunningApplication(processIdentifier: pid), let value = applicationContext(app),
+              value.processID == pid else { return nil }
+        return value
+    }
+    @discardableResult private func updateRecipient(_ pid: Int32, with value: ApplicationContext?) -> Bool {
+        recipientIndex.update(pid, with: value, recheck: liveRecipient)
+    }
     private func refreshRecipientContexts() {
-        recipientContexts = RunningApplicationSnapshot.contexts(for: NSWorkspace.shared.runningApplications,
-                                                               registry: registry, overrides: settings.overrides)
+        recipientIndex = RecipientContextIndex(RunningApplicationSnapshot.contexts(
+            for: NSWorkspace.shared.runningApplications, registry: registry, overrides: settings.overrides))
         recipientOverrides = settings.overrides
     }
     private func refreshApplication() {
-        context = currentApplicationContext()
-        if context.processID > 0 { recipientContexts[context.processID] = context }
-        if context.processID == ProcessInfo.processInfo.processIdentifier { refreshPermissions() }
+        foreground = currentApplicationContext()
+        if foreground.processID > 0 { updateRecipient(foreground.processID, with: foreground) }
+        if foreground.processID == ProcessInfo.processInfo.processIdentifier { refreshPermissions() }
         if macBookKeyboardStatus.awaitingNeutral { refreshMacBookKeyboard() }
-        if context.processID != ProcessInfo.processInfo.processIdentifier { targetApp = context }
+        if foreground.processID != ProcessInfo.processInfo.processIdentifier { targetApp = foreground }
         refreshLayout()
         publish()
     }
@@ -544,6 +620,12 @@ import IOKit.hid
         macBookKeyboard.refresh()
         macBookKeyboardStatus = macBookKeyboard.status
     }
+    func recheckKeyboard() {
+        guard running, sessionActive, !terminating else { return }
+        publish()
+        refreshMacBookKeyboard()
+        engine.maintain()
+    }
     func setScreenshotAutoCopy(_ value: Bool) {
         store.update { $0.screenshotAutoCopy = value }
         settings = store.settings
@@ -589,12 +671,12 @@ import IOKit.hid
         if lastAppliedSettings != settings.physicalPolicySettings { settingsRevision &+= 1; lastAppliedSettings = settings.physicalPolicySettings }
         var input = RuntimePolicyInput()
         input.backend = settings.effectiveInputBackend; input.deviceScope = settings.effectiveKeyboardScope
-        input.foreground = context
+        input.foreground = foreground
         input.paused = terminating || paused || status.emergencyPaused
         input.manualPassThrough = status.manualPassThrough
         input.secureInput = IsSecureEventInputEnabled()
         input.session = sessionEpoch; input.sessionActive = sessionActive
-        input.shortcutEnabled = settings.enabled && registry != nil && configurationError == nil && (!settings.isAdvancedModeEnabled || !installationRecoveryPending)
+        input.shortcutEnabled = settings.enabled && registry != nil && !store.requiresRecovery && (!settings.isAdvancedModeEnabled || !installationRecoveryPending)
         input.screenshotEnabled = settings.screenshotAutoCopy
         input.settingsRevision = settingsRevision
         input.restartToken = restartToken
@@ -606,10 +688,20 @@ import IOKit.hid
         // Any client still retiring a lease gates BOTH backends until its bounded stop resolves.
         input.hidReleasePending = hidSlot.releasePending
         input.nativeRestorePending = macBookKeyboardStatus.restorePending || macBookKeyboardStatus.awaitingNeutral
+        if let session = chromePassThrough {
+            if let remote = session.resolve(foreground, uptime: ProcessInfo.processInfo.systemUptime,
+                                             shortcutsEnabled: RuntimePolicySnapshot.permitsShortcuts(for: input)) {
+                input.foreground = remote
+            } else {
+                chromePassThrough = nil
+            }
+        }
+        if context != input.foreground { context = input.foreground }
         let previous = policy.current
         let snapshot = policy.transition(input)
-        let observesWindow = snapshot.permitsShortcuts && settings.altF4Enabled && context.mode.allowsTranslation
-        engine.observeActiveWindow(processID: observesWindow ? context.processID : 0)
+        let tracksFinder = settings.finderEnabled && context.bundleID == "com.apple.finder"
+        let observesWindow = snapshot.permitsShortcuts && (settings.altF4Enabled || tracksFinder || snapshot.permitsScreenshots) && context.mode.allowsTranslation
+        engine.observeActiveWindow(processID: observesWindow ? context.processID : 0, finder: observesWindow && tracksFinder)
         remoteRegistry.configure(active: snapshot.permitsShortcuts, preferences: settings.remoteSources)
         calibration.refresh(policy: snapshot, producers: remoteRegistry.snapshot.producers)
         synchronizeCalibrationStatus()
@@ -622,12 +714,14 @@ import IOKit.hid
             // restorePending can mask an awaitingNeutral flip in the policy input.
             // The engine needs the exact flag: it decides whether key edges wake us.
             let neutralChanged = config.nativeMappingAwaitingNeutral != macBookKeyboardStatus.awaitingNeutral
-            guard deviceChanged || routingChanged || neutralChanged || recipientsChanged else { return }
+            let transportChanged = config.awaitingRawHIDTransport != shouldWaitForHID(config)
+            guard deviceChanged || routingChanged || neutralChanged || recipientsChanged || transportChanged else { return }
             config.recipients = recipientContexts
             config.inputRouting = remoteRegistry.snapshot; config.deviceInputs = settings.effectiveDeviceInputs
             config.nativeMappingAwaitingNeutral = macBookKeyboardStatus.awaitingNeutral
+            if deviceChanged { configureHIDTransport(&config) }
+            else { config.awaitingRawHIDTransport = shouldWaitForHID(config) }
             lastEngineConfiguration = config
-            if deviceChanged { hid?.update(config, active: settings.usesHID && !macBookKeyboardStatus.restorePending) }
             if deviceChanged || routingChanged {
                 screenshot.applyPhysicalPreferences(config.deviceInputs)
                 screenshot.applyInputRouting(config.inputRouting)
@@ -679,20 +773,36 @@ import IOKit.hid
                                       printScreen: settings.printScreenBehavior)
         screenshot.applyInputRouting(config.inputRouting)
         screenshot.applyPhysicalPreferences(config.deviceInputs)
-        hid?.update(config, active: settings.usesHID && !macBookKeyboardStatus.restorePending)
+        configureHIDTransport(&config)
         // HID transports App-sensitive chords raw; annotated delivery supplies
         // receiving-App semantics. Classified remote sources keep separate ledgers.
         lastEngineConfiguration = config
         engine.update(config)
         inputSources.updateRuntimePolicy(snapshot, protection: sourceSuspension(for: context))
     }
+    private func shouldWaitForHID(_ configuration: EngineConfiguration) -> Bool {
+        configuration.enabled && configuration.destinationSemantics && hid?.rawTransportReady != true
+    }
+    private func configureHIDTransport(_ configuration: inout EngineConfiguration) {
+        // Disable destination rewriting in the mailbox *before* a helper can
+        // start translating. In the opposite direction wait for its exact ACK.
+        if lastEngineConfiguration?.acceptsDestinationHID == true && !configuration.destinationSemantics {
+            configuration.awaitingRawHIDTransport = false
+            engine.update(configuration)
+        }
+        hid?.update(configuration, active: settings.usesHID && !macBookKeyboardStatus.restorePending)
+        configuration.awaitingRawHIDTransport = shouldWaitForHID(configuration)
+    }
     private func synchronizeHIDMode() {
-        let wanted = !terminating && settings.usesHID && !backgroundInstallationNeeded
+        let wanted = !terminating && !removalInProgress && settings.usesHID && !backgroundInstallationNeeded
         let retired = !wanted && hidSlot.active != nil
-        hidSlot.synchronize(wanted: wanted)
+        if retired { retirePermissionProbe() }
+        let changed = hidSlot.synchronize(wanted: wanted)
         if retired { hidStatus = HIDStatus() }
+        if changed && wanted { refreshBackgroundInputPermission() }
     }
     func setAdvancedModeEnabled(_ value: Bool) {
+        guard !removalInProgress else { return }
         store.update { $0.isAdvancedModeEnabled = value }
         settings = store.settings; configurationError = store.errorMessage
         guard store.errorMessage == nil else { return }
@@ -702,25 +812,70 @@ import IOKit.hid
     private func closeAdvancedMode() {
         driverActivation.stop(); driverCheckTask?.cancel(); driverCheckTask = nil
         driverApprovalLaunched = false
-        driverNeedsVerification = true; backgroundInputCheckPending = false
+        driverNeedsVerification = true; retirePermissionProbe()
         driverVerification = .unchecked; backgroundInputVerification = .unchecked
         driverApprovalNotice = nil; backgroundInputNotice = nil
         diagnosticsEnabled = false; debugUntil = nil
         if settingsPage == .diagnostics { settingsPage = .general }
     }
     func installAdvancedBackend() {
-        guard settings.usesHID else { return }
+        guard !removalInProgress, !removalRecoveryPending, settings.usesHID else { return }
         do { try BundledBackendInstaller.launch() }
         catch { driverApprovalNotice = error.localizedDescription }
     }
     func uninstallAdvancedBackend() {
-        guard settings.isAdvancedModeEnabled else { return }
+        guard settings.isAdvancedModeEnabled, !removalInProgress, !terminating else { return }
+        guard distributionSupportsSetup else {
+            removalNotice = "此版本無法管理進階背景元件。請使用經正式簽署及公證的完整發行包。"
+            return
+        }
+        guard !installationRecoveryPending else {
+            removalNotice = "請先復原中斷的安裝，尚未移除背景元件。"
+            return
+        }
         setInputBackend(.eventTap)
+        guard store.errorMessage == nil, !settings.usesHID, settings.inputBackend == .eventTap else {
+            removalNotice = "無法儲存一般模式設定，尚未移除。"
+            return
+        }
+        removalInProgress = true
+        awaitingReleaseForRemoval = true
+        removalNotice = "正在等待背景元件確認釋放鍵盤。"
+        continueRemovalIfReleased()
+    }
+
+    private func continueRemovalIfReleased() {
+        guard awaitingReleaseForRemoval else { return }
+        guard running, !terminating, !settings.usesHID, hidSlot.active == nil,
+              !hidSlot.releaseUnconfirmed, store.errorMessage == nil else {
+            awaitingReleaseForRemoval = false; removalInProgress = false
+            removalNotice = "無法確認鍵盤已釋放或設定已變更，尚未移除。"
+            return
+        }
+        guard !hidSlot.releasePending, hidSlot.retiringCount == 0 else { return }
+        awaitingReleaseForRemoval = false
+        removalNotice = "正在請求管理員確認移除。"
         do {
             try BundledBackendInstaller.uninstall { [weak self] code in
-                self?.driverApprovalNotice = code == 0 ? "已移除本 App 背景元件，共用 Driver 保留。" : "移除未完成或已取消；原背景元件保留。"
+                guard let self else { return }
+                removalInProgress = false
+                removalRecoveryPending = FileManager.default.fileExists(atPath: HIDService.root + "/.remove-recovery")
+                switch code {
+                case 0: removalNotice = "已移除本 App 背景元件，共用 Driver 與服務已保留。"
+                case 20: removalNotice = "未找到已安裝的背景元件。"
+                case 21: removalNotice = "已取消管理員驗證，未執行移除。"
+                case 22: removalNotice = "未通過安全檢查或其他安裝正在進行，未執行移除。"
+                case 23: removalNotice = "移除未完成，先前狀態已還原。請檢查後再試。"
+                case 24: removalNotice = "移除或還原不完整。請保留復原資料，再按移除嘗試還原。"
+                case 25: removalNotice = "背景元件已停用並移出，暫存清理未完成。請再按移除完成清理。"
+                default: removalNotice = "無法確認移除結果，請保留復原資料並確認背景元件狀態。"
+                }
+                publish()
             }
-        } catch { driverApprovalNotice = error.localizedDescription }
+        } catch {
+            removalInProgress = false
+            removalNotice = error.localizedDescription
+        }
     }
     func setLoginEnabled(_ value: Bool) {
         inputSources.setLoginEnabled(value); refreshPermissions()
@@ -728,7 +883,7 @@ import IOKit.hid
     func setEnabled(_ value: Bool) {
         store.update { $0.enabled = value }; settings = store.settings
         configurationError = store.errorMessage
-        if value { resume() } else { publish() }
+        if value && store.errorMessage == nil { resume() } else { publish() }
     }
     func applyRecommendedPreset() {
         store.applyRecommendedPreset()
@@ -744,24 +899,34 @@ import IOKit.hid
         configurationError = store.errorMessage; publish()
     }
     func setInputBackend(_ value: InputBackend) {
-        guard settings.isAdvancedModeEnabled else { return }
+        guard settings.isAdvancedModeEnabled, !removalInProgress else { return }
         store.update { $0.inputBackend = value
             $0.keyboardScope = .allKeyboards
         }
         settings = store.settings; configurationError = store.errorMessage
+        guard store.errorMessage == nil else { return }
+        if !settings.usesHID { retirePermissionProbe() }
         // Restore native layout before starting HID, which already swaps these physical keys.
         // HID virtual output and uncaptured external keyboards can have different
         // Win modifiers. A session tap cannot identify which device sent S, so
         // do not claim Shift+Alt+S from another keyboard as a screenshot.
         restartToken &+= 1; publish()
     }
+    private func retirePermissionProbe() {
+        backgroundProbeID = nil; backgroundVerifiedAt = nil
+        hid?.cancelPermissionProbe()
+        backgroundInputVerification = .unchecked; backgroundInputNotice = nil
+    }
     private func refreshBackgroundInputPermission() {
-        guard settings.usesHID, let hid, !backgroundInputCheckPending else { return }
-        backgroundInputCheckPending = true
+        guard settings.usesHID, let hid, backgroundProbeID == nil else { return }
+        let id = UUID()
+        backgroundProbeID = id
         backgroundInputVerification = .awaitingVerification
-        hid.checkInputAccess { [weak self] grant in
-            guard let self, self.settings.usesHID else { return }
-            self.backgroundInputCheckPending = false
+        hid.checkInputAccess { [weak self, weak hid] grant in
+            guard let self, self.backgroundProbeID == id, let hid, self.hid === hid else { return }
+            self.backgroundProbeID = nil
+            guard self.settings.usesHID else { return }
+            self.backgroundVerifiedAt = ProcessInfo.processInfo.systemUptime
             self.backgroundInputVerification = PermissionVerification(verifiedGrant: grant)
             self.backgroundInputNotice = grant == nil ? "背景元件尚未連線，請關閉並重新開啟 App。" : nil
         }
@@ -801,6 +966,10 @@ import IOKit.hid
         configurationError = store.errorMessage; publish()
     }
     @discardableResult private func saveRemotePreference(_ preference: RemoteSourcePreference, publishChanges: Bool = true) -> Bool {
+        if preference.semantics == .automatic, preference.transport == .generic, !preference.learned {
+            removeRemotePreference(preference.identity)
+            return store.errorMessage == nil
+        }
         guard settings.remoteSources.contains(where: { $0.identity == preference.identity }) || settings.remoteSources.count < 32 else {
             remotePreferenceNotice = "已達 32 個來源設定上限；請將不使用的來源恢復自動判定後再試。"
             return false
@@ -810,13 +979,14 @@ import IOKit.hid
             else { $0.remoteSources.append(preference) }
         }
         settings = store.settings; remotePreferenceNotice = store.errorMessage
-        if store.errorMessage == nil { configurationError = nil }
+        configurationError = store.errorMessage
         if publishChanges { publish() }
         return store.errorMessage == nil && settings.remoteSources.contains(preference)
     }
     func setRemoteSemantics(_ semantics: RemoteSemantics, source: RemoteSourceStatus) {
         calibration.cancel(); synchronizeCalibrationStatus()
-        saveRemotePreference(.init(identity: source.identity, semantics: semantics, transport: source.transport))
+        let explicitTransport = settings.remoteSources.first { $0.identity == source.identity }?.transport ?? .generic
+        saveRemotePreference(.init(identity: source.identity, semantics: semantics, transport: explicitTransport))
     }
     func setRemoteTransport(_ transport: RemoteTransport, source: RemoteSourceStatus) {
         calibration.cancel(); synchronizeCalibrationStatus()
@@ -857,21 +1027,35 @@ import IOKit.hid
         synchronizeCalibrationStatus(); publish()
     }
     func resetRemotePreference(_ source: RemoteSourceStatus) {
+        removeRemotePreference(source.identity)
+    }
+    func removeRemotePreference(_ identity: String) {
         calibration.cancel(); synchronizeCalibrationStatus()
-        store.update { $0.remoteSources.removeAll { $0.identity == source.identity } }
+        store.update { $0.remoteSources.removeAll { $0.identity == identity } }
+        remotePreferenceNotice = store.errorMessage
         settings = store.settings; configurationError = store.errorMessage; publish()
     }
     func discoverRemoteSources() { remoteRegistry.discover() }
+    func endPendingRemoteWork(_ source: RemoteSourceStatus) {
+        remotePreferenceNotice = remoteRegistry.endPendingWork(for: source) ?
+            "已取消此主機上次的待處理操作，偏好設定保留。請放開按鍵，再從目前的控制端重新輸入。" :
+            "遠端程序已改變，請重新偵測來源。"
+    }
     var canCalibrateRemote: Bool { policy.current?.permitsShortcuts == true }
     private func synchronizeCalibrationStatus() {
         if calibrationStatus != calibration.status { calibrationStatus = calibration.status }
     }
     func setDeviceExperience(_ experience: DeviceExperience, identity: String) {
         guard (settings.deviceInputs.first { $0.identity == identity }?.experience ?? .windows) != experience else { return }
-        store.update {
-            if let i = $0.deviceInputs.firstIndex(where: { $0.identity == identity }) { $0.deviceInputs[i].experience = experience }
-            else if $0.deviceInputs.count < 16 { $0.deviceInputs.append(.init(identity: identity, experience: experience)) }
+        guard experience == .windows || settings.deviceInputs.filter({ $0.experience == .nativeMac }).count < 16 else {
+            devicePreferenceNotice = "已保存 16 個 Native Mac 偏好。請先移除不再使用的鍵盤設定。"
+            return
         }
+        store.update {
+            $0.deviceInputs.removeAll { $0.identity == identity || $0.experience == .windows }
+            if experience == .nativeMac { $0.deviceInputs.append(.init(identity: identity, experience: experience)) }
+        }
+        devicePreferenceNotice = store.errorMessage
         settings = store.settings; configurationError = store.errorMessage; publish()
     }
     func setFinderBrightnessEnterEnabled(_ value: Bool) {
@@ -920,9 +1104,20 @@ import IOKit.hid
         pausedUntilRestart = minutes == nil
         publish(); onStatusChange?()
     }
-    func resume() {
-        // The explicit restart is the user's confirmation after an unacknowledged HID stop.
+    var needsReleaseConfirmation: Bool { hidSlot.releaseUnconfirmed }
+    func restartByUser() {
+        if hidSlot.releaseUnconfirmed {
+            let alert = NSAlert()
+            alert.messageText = "尚未確認背景元件已釋放鍵盤"
+            alert.informativeText = "請先放開所有按鍵，確認實體鍵盤可正常使用。若仍不正常，請取消並保留暫停保護。"
+            alert.addButton(withTitle: "取消")
+            alert.addButton(withTitle: "已確認鍵盤正常，重新啟動")
+            guard alert.runModal() == .alertSecondButtonReturn else { return }
+        }
         hidSlot.clearUnconfirmedRelease()
+        resume()
+    }
+    private func resume() {
         engine.observeActiveWindow(processID: 0)
         pauseUntil = nil; pausedUntilRestart = false; status.emergencyPaused = false
         restartToken &+= 1; publish(); onStatusChange?()
@@ -940,18 +1135,38 @@ import IOKit.hid
     }
     func removeOverride(_ bundleID: String) {
         store.update { $0.overrides.removeValue(forKey: bundleID) }
-        settings = store.settings; refreshApplication()
+        settings = store.settings; configurationError = store.errorMessage; refreshApplication()
+    }
+    var requiresSettingsRecovery: Bool { store.requiresRecovery }
+    func confirmSettingsReset() {
+        guard store.requiresRecovery else { return }
+        let alert = NSAlert()
+        alert.messageText = "要備份無法讀取的設定並重設嗎？"
+        alert.informativeText = "如果來自新版，請優先改用新版。重設會將原件保留在本機偏好設定，並關閉輸入轉換。"
+        alert.addButton(withTitle: "取消"); alert.addButton(withTitle: "備份並重設")
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
+        store.resetUnreadableSettings()
+        settings = store.settings; configurationError = store.errorMessage; refreshApplication()
     }
     func chooseApplication() {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true; panel.canChooseDirectories = false
         panel.allowedContentTypes = [.applicationBundle]
         panel.directoryURL = URL(fileURLWithPath: "/Applications")
-        panel.prompt = "加入 App 規則"
-        panel.message = "加入後先使用原樣通過；回到 App 規則頁選擇要套用的 Profile。"
-        if panel.runModal() == .OK, let url = panel.url, let id = Bundle(url: url)?.bundleIdentifier {
-            assign(.disabled, bundleID: id)
-        }
+        panel.prompt = "選擇 App"
+        panel.message = "先檢視目前適用的模式，確認後才儲存。"
+        guard panel.runModal() == .OK, let url = panel.url, let bundle = Bundle(url: url),
+              let id = bundle.bundleIdentifier, let registry else { return }
+        let current = registry.mode(for: id, executablePath: bundle.executableURL?.path ?? "", overrides: settings.overrides)
+        let alert = NSAlert(), picker = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 340, height: 28))
+        let choices = ApplicationMode.allCases
+        picker.addItems(withTitles: choices.map(\.title)); picker.selectItem(withTitle: current.title)
+        alert.messageText = id
+        alert.informativeText = "目前適用「\(current.title)」。遠端與虛擬機模式會保留原始 Ctrl。停用延伸規則仍會轉換基本複製貼上。變更會套用到整個 App 的所有視窗與分頁。"
+        alert.accessoryView = picker
+        alert.addButton(withTitle: "儲存規則"); alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn, choices.indices.contains(picker.indexOfSelectedItem) else { return }
+        assign(choices[picker.indexOfSelectedItem], bundleID: id)
     }
     func requestAccessibility() {
         _ = KeyboardPermissionRequest.perform(read: { PermissionStatus.current(advanced: settings.usesHID) })

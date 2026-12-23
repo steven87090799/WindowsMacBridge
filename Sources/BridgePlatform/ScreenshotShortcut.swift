@@ -79,23 +79,47 @@ public enum ScreenshotDecision: Equatable, Sendable {
 
 /// Pairs native screenshot keys across local and Universal Control input streams.
 struct NativeScreenshotPresses {
-    private struct Press: Equatable {
+    private struct Press {
         let key: UInt16
         let processID: Int32
         let stateID: Int64
         let source: SourceWorkToken?
+        let timestamp: UInt64
     }
     private var slots = [Press?](repeating: nil, count: 4)
+    // Separate from held ownership. A duplicate may arrive after the up or
+    // after neutral recovery. Only keep the four most recent claimed downs.
+    private var recent = [Press?](repeating: nil, count: 4)
+    private var nextRecent = 0
     var isEmpty: Bool { slots.allSatisfy { $0 == nil } }
+
+    // Called once after disabling. A remote key has no comparable local HID state.
+    mutating func releaseNeutralKeys(_ down: Set<UInt16>) {
+        for i in slots.indices {
+            guard let press = slots[i], press.source == nil, !down.contains(press.key) else { continue }
+            slots[i] = nil
+        }
+    }
 
     mutating func discardRevokedSources() {
         for i in slots.indices where slots[i]?.source?.isCurrent == false { slots[i] = nil }
+        for i in recent.indices where recent[i]?.source?.isCurrent == false { recent[i] = nil }
     }
 
     mutating func handle(key: UInt16, evidence: InputOriginEvidence, source: SourceWorkToken?,
-                         isDown: Bool, isRepeat: Bool, allowsCapture: Bool) -> ScreenshotDecision {
-        let press = Press(key: key, processID: evidence.processID, stateID: evidence.stateID, source: source)
-        let existing = slots.firstIndex(of: press)
+                         isDown: Bool, isRepeat: Bool, allowsCapture: Bool, timestamp: UInt64 = 0) -> ScreenshotDecision {
+        func sameStream(_ slot: Press?) -> Bool {
+            guard let slot else { return false }
+            return slot.key == key && slot.processID == evidence.processID &&
+                slot.stateID == evidence.stateID && slot.source == source
+        }
+        let existing = slots.firstIndex(where: sameStream)
+        // Re-delivery is not a new capture. A late up must not retire a newer
+        // down on the same stream. Untimed events retain the lost-up fallback.
+        if let existing, let old = slots[existing], timestamp != 0, old.timestamp != 0,
+           timestamp < old.timestamp || (isDown && timestamp == old.timestamp) { return .suppress }
+        if isDown, !isRepeat, allowsCapture, timestamp != 0,
+           recent.contains(where: { $0?.timestamp == timestamp && sameStream($0) }) { return .suppress }
         if !isDown || isRepeat {
             guard let existing, source?.isCurrent != false else { return .passThrough }
             if !isDown { slots[existing] = nil }
@@ -103,8 +127,15 @@ struct NativeScreenshotPresses {
         }
         // A new non-repeat down supersedes a release lost during a disconnect.
         if let existing { slots[existing] = nil }
-        guard allowsCapture, source?.isCurrent != false, let slot = slots.firstIndex(of: nil) else { return .passThrough }
-        slots[slot] = press
+        guard allowsCapture, source?.isCurrent != false,
+              let slot = slots.firstIndex(where: { $0 == nil }) else { return .passThrough }
+        let claimed = Press(key: key, processID: evidence.processID, stateID: evidence.stateID,
+                            source: source, timestamp: timestamp)
+        slots[slot] = claimed
+        if timestamp != 0 {
+            recent[nextRecent] = claimed
+            nextRecent = (nextRecent + 1) % recent.count
+        }
         return .capture
     }
 }

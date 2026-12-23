@@ -17,7 +17,9 @@ class DriverProcessRunnerTests(unittest.TestCase):
         cls.root = Path(cls.directory.name)
         cls.manager = cls.root/'TestManager'
         cls.runner = cls.root/'TestRunner'
+        cls.lock = cls.root/'transaction.lock'
         result = subprocess.run(['/usr/bin/clang','-O1','-Wall','-Wextra','-Werror',
+                                 '-DWMB_TRANSACTION_LOCK='+json.dumps(str(cls.lock)),
                                  '-DWMB_DRIVER_TIMEOUT=1','-DWMB_MANAGER_PATH='+json.dumps(str(cls.manager)),
                                  str(ROOT/'Resources/Installer/DriverProcessRunner.c'),'-o',str(cls.runner)],
                                 capture_output=True,text=True,timeout=30)
@@ -33,6 +35,19 @@ class DriverProcessRunnerTests(unittest.TestCase):
         result = subprocess.run([str(self.runner),str(self.manager),'activate',str(log)],
                                 capture_output=True,text=True,timeout=6)
         return result, log
+
+    def test_shell_retains_the_lock_until_exit_and_crash_releases_it(self):
+        script = 'umask 077; exec 9>>"$1"; "$2" --lock-transaction || exit $?'
+        command = ['/bin/bash', '-c', script + '; echo ready; read ignored', 'test', str(self.lock), str(self.runner)]
+        process = subprocess.Popen(command, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        try:
+            self.assertEqual(process.stdout.readline().strip(), 'ready')
+            probe = ['/bin/bash', '-c', script, 'test', str(self.lock), str(self.runner)]
+            self.assertEqual(subprocess.run(probe, timeout=5).returncode, 75)
+        finally:
+            process.kill()
+            process.communicate(timeout=5)
+        self.assertEqual(subprocess.run(probe, timeout=5).returncode, 0)
 
     def test_normal_exit_and_bounded_log(self):
         result, log = self.run_manager("printf 'completed\\n'\n")

@@ -10,9 +10,9 @@ bridge_path_file="${BRIDGE_APP_PATH_FILE:-build/SINGLE_APP_PATH.txt}"
 bridge_app="$(cat "$bridge_path_file")"
 codesign --verify --strict "$bridge_app"
 [[ -f "$bridge_app/Contents/Resources/BackendPayload/InstallBackend.sh" ]] || { echo 'DMG requires the complete single App.' >&2; exit 1; }
-bridge_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$bridge_app/Contents/Info.plist")"
-bridge_release="${BRIDGE_RELEASE_VERSION:-$bridge_version-preview.1}"
-[[ "$bridge_release" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?$ ]] || { echo 'Invalid release version.' >&2; exit 1; }
+source scripts/distribution.sh
+bridge_package_identity "$bridge_app"
+if [[ "$bridge_distribution" == public ]]; then bridge_check_publisher "$bridge_app"; fi
 bridge_name="WindowsMacBridge-$bridge_release-macos-arm64"
 bridge_output="$task_root/build/download/$bridge_name.dmg"
 [[ ! -e "$bridge_output" && ! -e "$bridge_output.sha256" ]] || { echo 'DMG output exists; left unchanged.' >&2; exit 1; }
@@ -27,6 +27,12 @@ codesign --verify --strict "$bridge_stage/Volume/WindowsMacBridge.app"
 echo 'Creating drag-install DMG'
 hdiutil create -volname WindowsMacBridge -srcfolder "$bridge_stage/Volume" \
     -format UDZO "$bridge_stage/$bridge_name.dmg"
+if [[ "$bridge_distribution" == public ]]; then
+    /usr/bin/codesign --force --timestamp --sign "$CODE_SIGN_IDENTITY" --identifier local.WindowsMacBridge.DiskImage "$bridge_stage/$bridge_name.dmg"
+    bridge_notarize "$bridge_stage/$bridge_name.dmg" "$bridge_stage/$bridge_name.dmg" "$bridge_stage/notary.json"
+    /usr/bin/codesign --verify --strict "$bridge_stage/$bridge_name.dmg"
+    /usr/sbin/spctl --assess --type open --context context:primary-signature "$bridge_stage/$bridge_name.dmg"
+fi
 echo 'Verifying drag-install DMG'
 hdiutil verify "$bridge_stage/$bridge_name.dmg"
 python3 scripts/publish-archive.py "$bridge_stage/$bridge_name.dmg" "$bridge_output"

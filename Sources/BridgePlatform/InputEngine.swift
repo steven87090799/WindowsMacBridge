@@ -33,6 +33,8 @@ public struct EngineConfiguration: Equatable, Sendable {
     public var physicalBackend: InputBackend = .eventTap
     public var inputRouting = InputRoutingSnapshot()
     public var deviceInputs: [DeviceInputPreference] = []
+    public var awaitingRawHIDTransport = false
+    public var acceptsDestinationHID: Bool { destinationSemantics && !awaitingRawHIDTransport }
     public var hostAllowsTranslation: Bool {
         physicalBackend != .deviceHID || runtimePolicy?.input.manualPassThrough != true
     }
@@ -75,6 +77,7 @@ public struct EngineStatus: Equatable, Sendable {
     public var secureInput = false
     public var tapActive = false
     public var awaitingNeutral = true
+    public var modifierWaitTimedOut = false
     public var fault: String?
     public var emergencyPaused = false
     public var manualPassThrough = false
@@ -89,18 +92,74 @@ public struct EngineStatus: Equatable, Sendable {
     public init() {}
 }
 
-/// Cross-thread mailbox. The input callback only uses try(), never waits for the UI lock.
-/// The run-loop maintenance tick may wait briefly so a coalesced wake cannot lose a configuration update.
-private final class EngineMailbox: @unchecked Sendable {
-    let lock = NSLock()
-    var configuration = EngineConfiguration()
-    var revision: UInt64 = 0
-    var status = EngineStatus()
-    var stopping = false
-    var runLoop: CFRunLoop?
-    var maintenanceSource: CFRunLoopSource?
+/// All mutable fields are protected by lock. A reader already holding the
+/// current publication only checks its atomic gate, never the UI/status lock.
+final class EngineMailbox: @unchecked Sendable {
+    enum Read {
+        case current
+        case changed(EngineConfiguration, UInt64, SourceWorkGate)
+        case retry
+        case stopped
+    }
+
+    fileprivate let lock: NSLock
+    fileprivate private(set) var configuration = EngineConfiguration()
+    fileprivate private(set) var revision: UInt64 = 0
+    private var publication = SourceWorkGate()
+    fileprivate var status = EngineStatus()
+    fileprivate private(set) var stopping = false
+    fileprivate var drainedRevision: UInt64?
+    fileprivate var finished = false
+    fileprivate var runLoop: CFRunLoop?
+    fileprivate var maintenanceSource: CFRunLoopSource?
     /// A lifecycle/host request: re-read permissions now, not on the key-edge budget.
-    var authorizationCheckRequested = true
+    fileprivate var authorizationCheckRequested = true
+
+    init(lock: NSLock = NSLock()) { self.lock = lock }
+
+    func read(after applied: SourceWorkGate?, waitingForMailbox: Bool) -> Read {
+        // A host snapshot, wake or identical settings update cannot invalidate
+        // a shortcut. A coalesced maintenance wake always takes the lock.
+        if !waitingForMailbox, applied?.isCurrentWithoutWaiting == true { return .current }
+        if waitingForMailbox { lock.lock() }
+        else if !lock.try() { return .retry }
+        defer { lock.unlock() }
+        if stopping { return .stopped }
+        if applied === publication { return .current }
+        return .changed(configuration, revision, publication)
+    }
+
+    func stop() {
+        lock.lock(); defer { lock.unlock() }
+        stopping = true
+        publication.invalidate()
+    }
+
+    func publish(_ next: EngineConfiguration) -> (previous: EngineConfiguration, cancel: Bool)? {
+        lock.lock(); defer { lock.unlock() }
+        let previous = configuration
+        guard !stopping, previous != next else { return nil }
+        // Revoke the old snapshot before replacing the policy. Callbacks that
+        // race this write must defer to maintenance, never use stale settings.
+        publication.invalidate()
+        let cancel = previous.context != next.context || previous.enabled != next.enabled ||
+            previous.generation != next.generation ||
+            previous.sessionActive != next.sessionActive || previous.keyboardScope != next.keyboardScope ||
+            previous.finderEnabled != next.finderEnabled || previous.layoutSupported != next.layoutSupported ||
+            previous.finderPermanentDeleteEnabled != next.finderPermanentDeleteEnabled ||
+            previous.textNavigationEnabled != next.textNavigationEnabled ||
+            previous.altF4Enabled != next.altF4Enabled ||
+            previous.windowsKeyModifier != next.windowsKeyModifier ||
+            previous.winRunEnabled != next.winRunEnabled ||
+            previous.winSettingsEnabled != next.winSettingsEnabled ||
+            previous.winTaskViewEnabled != next.winTaskViewEnabled ||
+            previous.restartToken != next.restartToken || previous.physicalBackend != next.physicalBackend
+        configuration = next
+        revision &+= 1
+        publication = SourceWorkGate()
+        if cancel || previous.runtimePolicy != next.runtimePolicy { authorizationCheckRequested = true }
+        return (previous, cancel)
+    }
 }
 
 /// @unchecked Sendable is confined here: mutable event state belongs exclusively to run().
@@ -157,6 +216,8 @@ public final class InputEngine: @unchecked Sendable {
     private var policyGeneration: UInt64 = 0
     private var expiryTimer: Timer?
     private var expiryDeadline: Double?
+    private var modifierRetry = ModifierReleaseRetry()
+    private var heldModifierDeadline: Double?
     /// Sample ordinary local edges after the callback. Permission reads (AX, Input
     /// Monitoring, posting) on that path run at most once per interval; every
     /// configuration change, host maintenance and tap-disable event forces one.
@@ -171,7 +232,8 @@ public final class InputEngine: @unchecked Sendable {
 
     private func requestRecipient(_ pid: Int32, keyboard: Bool) {
         let now = ProcessInfo.processInfo.systemUptime
-        guard pid > 0, !recentRecipients.contains(where: { $0.0 == pid && now - $0.1 < 0.5 }),
+        let interval = configuration.recipients[pid] == nil ? 0.5 : 10.0
+        guard pid > 0, !recentRecipients.contains(where: { $0.0 == pid && now - $0.1 < interval }),
               recipientInbox.observe(pid, isKeyboard: keyboard) else { return }
         recentRecipients[nextRecipient] = (pid, now)
         nextRecipient = (nextRecipient + 1) % recentRecipients.count
@@ -202,6 +264,9 @@ public final class InputEngine: @unchecked Sendable {
     // Physical fallback + 16 incoming-source ledgers and their app-switch modifiers.
     private var releases = [(UInt16, Modifiers, Int32)?](repeating: nil, count: 17 * 128 + 17)
     private var releaseCount = 0
+    private var appliedPublication: SourceWorkGate?
+    private var policyReadable: Bool { appliedPublication?.isCurrentWithoutWaiting == true }
+    private var actionAuthority = SourceWorkGate()
 
     public init() {
         let marker = EventRewriter.generatedEventMarker
@@ -211,35 +276,48 @@ public final class InputEngine: @unchecked Sendable {
         _ = RuleEngine.browserCommandAlt; _ = RuleEngine.finderCommandAlt; _ = RuleEngine.finderExtras
         _ = RuleEngine.textNavigation; _ = RuleEngine.system; _ = RuleEngine.systemExtras
     }
+    @MainActor public func setScreenshotFocusHandler(_ handler: @escaping @MainActor () -> Void) {
+        actions.onFocusChange = handler
+    }
+    @MainActor public func bindScreenshotFocus(to manager: ScreenshotManager) {
+        manager.bindCaptureTarget(actions)
+        setScreenshotFocusHandler { [weak manager] in manager?.focusChanged() }
+    }
     @MainActor public func setScreenshotHandler(_ handler: @escaping @MainActor @Sendable (ScreenshotKind, SourceWorkToken?) -> Void) {
         actions.onScreenshot = handler
     }
-    @MainActor public func observeActiveWindow(processID: Int32) {
-        actions.observeActiveWindow(processID: processID)
+    @MainActor public func observeActiveWindow(processID: Int32, finder: Bool = false) {
+        actions.observeActiveWindow(processID: processID, finder: finder)
     }
     /// Invoke once per instance, by the owning lifecycle coordinator.
-    public func start() { Thread { [self] in run() }.start() }
+    public func start() {
+        Thread { [self] in
+            run()
+            mailbox.lock.lock(); mailbox.finished = true; mailbox.lock.unlock()
+        }.start()
+    }
+    /// The disabled policy must have actually reached the input thread.
+    /// A snapshot from an older pause is not a shutdown acknowledgement.
+    public var hasDrainedInput: Bool {
+        mailbox.lock.lock(); defer { mailbox.lock.unlock() }
+        return mailbox.finished || (mailbox.drainedRevision == mailbox.revision && !mailbox.configuration.needsEventTap)
+    }
+    private var finished: Bool {
+        mailbox.lock.lock(); defer { mailbox.lock.unlock() }
+        return mailbox.finished
+    }
+    public func stopAndWait() async {
+        stop()
+        let limit = ContinuousClock.now.advanced(by: .milliseconds(500))
+        while !finished && ContinuousClock.now < limit {
+            do { try await Task.sleep(for: .milliseconds(10)) } catch { return }
+        }
+    }
     public func update(_ configuration: EngineConfiguration) {
-        mailbox.lock.lock()
-        let previous = mailbox.configuration
-        guard previous != configuration else { mailbox.lock.unlock(); return }
-        let cancel = previous.context != configuration.context || previous.enabled != configuration.enabled ||
-            previous.generation != configuration.generation ||
-            previous.sessionActive != configuration.sessionActive || previous.keyboardScope != configuration.keyboardScope ||
-            previous.finderEnabled != configuration.finderEnabled || previous.layoutSupported != configuration.layoutSupported ||
-            previous.finderPermanentDeleteEnabled != configuration.finderPermanentDeleteEnabled ||
-            previous.textNavigationEnabled != configuration.textNavigationEnabled ||
-            previous.altF4Enabled != configuration.altF4Enabled ||
-            previous.windowsKeyModifier != configuration.windowsKeyModifier ||
-            previous.winRunEnabled != configuration.winRunEnabled ||
-            previous.winSettingsEnabled != configuration.winSettingsEnabled ||
-            previous.winTaskViewEnabled != configuration.winTaskViewEnabled ||
-            previous.restartToken != configuration.restartToken || previous.physicalBackend != configuration.physicalBackend
-        mailbox.configuration = configuration; mailbox.revision &+= 1
-        if cancel || previous.runtimePolicy != configuration.runtimePolicy { mailbox.authorizationCheckRequested = true }
-        mailbox.lock.unlock()
+        guard let (previous, cancel) = mailbox.publish(configuration) else { return }
         if cancel { actions.cancelPending() }
-        else if previous.deviceInputs != configuration.deviceInputs { actions.cancelLocalPending() }
+        else if previous.deviceInputs != configuration.deviceInputs ||
+            previous.acceptsDestinationHID != configuration.acceptsDestinationHID { actions.cancelLocalPending() }
         wake()
     }
     public func snapshot() -> EngineStatus {
@@ -255,10 +333,8 @@ public final class InputEngine: @unchecked Sendable {
         requested || !keyEdgeOnly || now - last >= keyEdgeAuthorizationInterval
     }
     public func stop() {
+        mailbox.stop()
         actions.cancelPending(disable: true)
-        mailbox.lock.lock()
-        mailbox.stopping = true
-        mailbox.lock.unlock()
         wake()
     }
 
@@ -307,27 +383,64 @@ public final class InputEngine: @unchecked Sendable {
         CFRunLoopSourceInvalidate(source)
         maintenanceSource = nil
         destroyTap()
-        actions.update(context: .init(), enabled: false)
+        actionAuthority.invalidate()
+        actions.update(context: .init(), enabled: false, waitForLock: true)
     }
 
     private func readConfiguration(waitingForMailbox: Bool) {
-        if waitingForMailbox { mailbox.lock.lock() }
-        else if !mailbox.lock.try() { requestInputTick(); return }
-        guard revision != mailbox.revision else { mailbox.lock.unlock(); return }
-        let next = mailbox.configuration
-        revision = mailbox.revision
-        mailbox.lock.unlock()
+        let next: EngineConfiguration
+        switch mailbox.read(after: appliedPublication, waitingForMailbox: waitingForMailbox) {
+        case .current, .stopped: return
+        case .retry: requestInputTick(); return
+        case .changed(let value, let version, let publication):
+            next = value
+            revision = version
+            appliedPublication = publication
+        }
 
-        let deviceChanged = configuration.deviceInputs != next.deviceInputs
+        let deviceChanged = configuration.deviceInputs != next.deviceInputs ||
+            configuration.acceptsDestinationHID != next.acceptsDestinationHID
         let pointerSourcesChanged = configuration.inputRouting.producers != next.inputRouting.producers
         let deliveryChanged = configuration.destinationSemantics != next.destinationSemantics
-        let preserveModifiers = next.preservesModifiers(from: configuration)
+        let oldTarget = deliveryContext ?? configuration.context
+        let refreshed = DestinationSemanticPolicy.context(target: oldTarget.processID, foreground: next.context,
+                                                          recipients: next.recipients)
+        // A formerly known recipient can disappear before its PID is reused.
+        // The provisional clipboard-only context cannot accept that process's up.
+        let lostIdentity = refreshed?.clipboardOnly == true && configuration.recipients[oldTarget.processID] != nil
+        let replaced = lostIdentity || refreshed?.replacesProcess(oldTarget) == true
+        let recipientChanged = deliveryContext != nil && configuration.context == next.context && refreshed != oldTarget
+        let preserveModifiers = !replaced && (next.preservesModifiers(from: configuration) || recipientChanged &&
+            configuration.generation == next.generation && !deviceChanged)
         if deviceChanged {
             mouseSelection.invalidate()
         } else if pointerSourcesChanged {
             mouseSelection.reconcileSources(from: configuration.inputRouting, to: next.inputRouting)
         }
+        if replaced {
+            queueReleases()
+            // A key-up intended for the deceased process cannot be posted to
+            // the new occupant. Global app-switch modifier cleanup still runs.
+            for i in 0..<releaseCount {
+                if let (key, _, pid) = releases[i], key != 54, key != 55, pid == oldTarget.processID {
+                    releases[i] = nil
+                    status.suppressedReleases &+= 1
+                }
+            }
+            processor.invalidate()
+            actionEpoch &+= 1
+        } else if recipientChanged {
+            queueReleases(invalidateRemote: false, invalidateMouse: false)
+        }
         if configuration.context != next.context { deliveryContext = nil }
+        else if recipientChanged { deliveryContext = refreshed }
+        if configuration.restartToken != next.restartToken ||
+            configuration.sessionActive != next.sessionActive ||
+            configuration.nativeMappingAwaitingNeutral != next.nativeMappingAwaitingNeutral ||
+            configuration.enabled != next.enabled {
+            modifierRetry = ModifierReleaseRetry()
+            heldModifierDeadline = nil
+        }
         configuration = next
 
         if configuration.restartToken != lastRestart || configuration.sessionActive != lastSessionActive {
@@ -393,7 +506,7 @@ public final class InputEngine: @unchecked Sendable {
         releaseCount = 0
     }
 
-    private func configureProcessor(preservingModifiersOnAppChange: Bool = false) {
+    private func configureProcessor(preservingModifiersOnAppChange: Bool = false, maintenance: Bool = false) {
         let scopeSupported = configuration.physicalBackend != .eventTap || BackendCapabilities.eventTap.supports(configuration.keyboardScope, preferences: configuration.deviceInputs)
         status.backendIssue = !scopeSupported ? "指定鍵盤範圍／Native Mac 偏好需要裝置 HID；備援已停止實體快捷鍵翻譯，遠端來源保持獨立。" :
             configuration.physicalBackend == .deviceHID && !configuration.destinationSemantics ?
@@ -403,7 +516,7 @@ public final class InputEngine: @unchecked Sendable {
             status.fault == nil && !status.emergencyPaused && scopeSupported
         let recipientContext = deliveryContext ?? configuration.context
         processor.configure(context: recipientContext,
-                            enabled: active && (configuration.physicalBackend == .eventTap || configuration.destinationSemantics), layoutSupported: configuration.layoutSupported,
+                            enabled: active && (configuration.physicalBackend == .eventTap || configuration.acceptsDestinationHID), layoutSupported: configuration.layoutSupported,
                             controlsEnabled: active && configuration.physicalBackend == .eventTap, finderEnabled: configuration.finderEnabled,
                             finderPermanentDeleteEnabled: configuration.finderPermanentDeleteEnabled,
                             textNavigationEnabled: configuration.textNavigationEnabled,
@@ -436,11 +549,17 @@ public final class InputEngine: @unchecked Sendable {
             guard releaseCount < releases.count else { status.suppressedReleases &+= 1; return }
             releases[releaseCount] = (key, flags, pid); releaseCount += 1
         }
-        _ = actions.update(context: configuration.context,
+        let applied = actions.update(context: configuration.context,
                            enabled: sourcePolicy.enabled && !processor.manualPassThrough,
                            finderEnabled: configuration.finderEnabled,
                            finderPermanentDeleteEnabled: configuration.finderPermanentDeleteEnabled,
-                           epoch: actionEpoch)
+                           epoch: actionEpoch, waitForLock: maintenance)
+        if !applied {
+            actionAuthority.invalidate()
+            requestInputTick()
+        } else if maintenance && !actionAuthority.isCurrent {
+            actionAuthority = SourceWorkGate()
+        }
     }
 
     private func tick() {
@@ -495,13 +614,10 @@ public final class InputEngine: @unchecked Sendable {
             attemptedStart = true
             createTap()
         }
-        configureProcessor()
-        if (configuration.physicalBackend == .eventTap || configuration.destinationSemantics) && tap != nil && configuration.enabled && configuration.sessionActive && status.accessibility &&
-            !status.secureInput && processor.isAwaitingNeutral && hardwareIsNeutral() {
-            processor.reconcileNeutralHardware()
-        }
+        configureProcessor(maintenance: true)
         status.tapActive = tap.map { CGEvent.tapIsEnabled(tap: $0) } == true &&
             pointerTap.map { CGEvent.tapIsEnabled(tap: $0) } == true
+        let mappingReady = maintainLocalInput(now: now)
         status.awaitingNeutral = processor.isAwaitingNeutral
         status.processed = processor.processedCount &+ remote.processedCount
         status.translated = processor.translatedCount &+ remote.translatedCount
@@ -513,9 +629,15 @@ public final class InputEngine: @unchecked Sendable {
             status.diagnostics = diagnostics.snapshot()
             publishedDiagnosticRevision = diagnostics.revision
         }
-        mailbox.lock.lock(); let previous = mailbox.status; mailbox.status = status; mailbox.lock.unlock()
-        if Self.requiresHostWake(previous: previous, next: status,
-                                 everyChange: diagnostics.isActive(at: now) || configuration.nativeMappingAwaitingNeutral) {
+        mailbox.lock.lock()
+        let previous = mailbox.status
+        mailbox.status = status
+        if !configuration.needsEventTap, tap == nil, pointerTap == nil, releaseCount == 0 {
+            mailbox.drainedRevision = revision
+        }
+        mailbox.lock.unlock()
+        if mappingReady || Self.requiresHostWake(previous: previous, next: status,
+                                                 everyChange: diagnostics.isActive(at: now)) {
             notifyActivity()
         }
         scheduleExpiry()
@@ -523,7 +645,8 @@ public final class InputEngine: @unchecked Sendable {
     /// Counters advance on every key edge. Waking the host for them ran a full
     /// MainActor tick (TCC reads, policy, registry, SwiftUI publish) per keystroke.
     /// They are still published with the next material change or on request.
-    /// Live diagnostics and a pending Fn/Ctrl neutral check still need key edges.
+    /// Live diagnostics need every change. A pending remap wakes separately
+    /// when its modifiers are up, even if the last release event was lost.
     static func requiresHostWake(previous: EngineStatus, next: EngineStatus, everyChange: Bool) -> Bool {
         if everyChange { return previous != next }
         var before = previous, after = next
@@ -535,15 +658,56 @@ public final class InputEngine: @unchecked Sendable {
     private var hasInputAuthorization: Bool {
         status.listenAccess
     }
-    /// One shared one-shot timer for held remote keys and diagnostic expiry.
+    /// Only the input run loop reads HID state here. Releasing a modifier is
+    /// independent from releasing a letter, a remote stream or a seized device.
+    private func maintainLocalInput(now: Double) -> Bool {
+        let readable = configuration.sessionActive && status.listenAccess && !status.secureInput
+        let active = readable && configuration.enabled && status.tapActive && status.accessibility &&
+            status.postAccess && status.fault == nil && !status.emergencyPaused &&
+            (configuration.physicalBackend == .eventTap || configuration.acceptsDestinationHID)
+        let mapping = readable && configuration.nativeMappingAwaitingNeutral
+        let waiting = active && processor.isAwaitingNeutral
+        let staleModifier = active && heldModifierDeadline.map { now >= $0 } == true
+        if !active || staleModifier { heldModifierDeadline = nil }
+        let neutral = (mapping || waiting || staleModifier) && HardwareModifierGate.isNeutral()
+        if active && neutral && (waiting || staleModifier) {
+            processor.reconcileNeutralModifiers()
+            // The native modifier is already up. Forget a missed switcher
+            // edge without injecting a global modifier change.
+            appSwitch = NativeAppSwitchLatch()
+            heldModifierDeadline = nil
+        }
+        modifierRetry.update(waiting: (mapping || waiting) && !neutral, now: now)
+        status.modifierWaitTimedOut = modifierRetry.timedOut
+        if active && configuration.physicalBackend == .eventTap {
+            let target = (deliveryContext ?? configuration.context).processID
+            processor.checkPhysicalShortcuts(at: now, isDown: {
+                CGEventSource.keyState(.hidSystemState, key: $0)
+            }) { key, flags, pid in
+                guard pid > 0, pid == target, releaseCount < releases.count else {
+                    status.suppressedReleases &+= 1; return
+                }
+                releases[releaseCount] = (key, flags, pid); releaseCount += 1
+            }
+            deliverReleases()
+        }
+        return mapping && neutral
+    }
+
+    /// One shared one-shot timer for pending recovery, remote keys and diagnostics.
     /// This also releases diagnostic storage while input and the host are idle.
     private func scheduleExpiry() {
-        let deadline: Double?
-        switch (remote.nextExpiry, diagnostics.deadline) {
-        case let (a?, b?): deadline = min(a, b)
-        case let (a?, nil): deadline = a
-        case let (nil, b?): deadline = b
-        case (nil, nil): deadline = nil
+        var deadline = remote.nextExpiry
+        func include(_ other: Double?) {
+            if let other { deadline = min(deadline ?? other, other) }
+        }
+        include(diagnostics.deadline)
+        include(modifierRetry.deadline)
+        include(heldModifierDeadline)
+        if status.tapActive && configuration.enabled && configuration.sessionActive &&
+            configuration.physicalBackend == .eventTap && !status.secureInput &&
+            !status.emergencyPaused && status.fault == nil {
+            include(processor.nextPhysicalCheck)
         }
         if deadline == expiryDeadline, deadline == nil || expiryTimer?.isValid == true { return }
         expiryTimer?.invalidate(); expiryTimer = nil; expiryDeadline = deadline
@@ -552,15 +716,6 @@ public final class InputEngine: @unchecked Sendable {
             autoreleasepool { self?.expiryDeadline = nil; self?.tick() }
         }
         expiryTimer = timer; RunLoop.current.add(timer, forMode: .common)
-    }
-
-    private func hardwareIsNeutral() -> Bool {
-        let flags = CGEventSource.flagsState(.hidSystemState)
-        if !Self.modifiers(flags).isEmpty { return false }
-        for key in UInt16(0)..<128 where key != 57 { // Caps Lock is a latch, not a held modifier.
-            if CGEventSource.keyState(.hidSystemState, key: key) { return false }
-        }
-        return true
     }
 
     private func createTap() {
@@ -674,33 +829,56 @@ public final class InputEngine: @unchecked Sendable {
         }
         let recipient = Int32(truncatingIfNeeded: event.getIntegerValueField(.eventTargetUnixProcessID))
         if isMouse {
-            let active = configuration.enabled && configuration.hostAllowsTranslation && status.fault == nil &&
+            if type == .leftMouseDown, configuration.finderEnabled, configuration.context.bundleID == "com.apple.finder" {
+                actions.observeFinderNavigation()
+            }
+            let active = policyReadable && configuration.enabled && configuration.hostAllowsTranslation && status.fault == nil &&
                 !status.emergencyPaused && !processor.manualPassThrough
-            if active, type == .leftMouseDown, recipient > 0, recipient != configuration.context.processID,
-               configuration.recipients[recipient] == nil {
+            if active, type == .leftMouseDown, recipient > 0, recipient != configuration.context.processID {
                 requestRecipient(recipient, keyboard: false)
             }
-            mouseSelection.apply(to: event, origin: origin, configuration: configuration, active: active)
+            var sourceModifiers: Modifiers?
+            if active, case .remote(let index) = origin, !configuration.inputRouting.producers[index].independentFlags {
+                sourceModifiers = remote.pointerModifiers(for: evidence, now: ProcessInfo.processInfo.systemUptime)
+            }
+            mouseSelection.apply(to: event, origin: origin, configuration: configuration, active: active,
+                                 sourceModifiers: sourceModifiers)
             return Unmanaged.passUnretained(event)
         }
         let key = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
+        guard key != KeyboardEventProcessor.powerKey else { return Unmanaged.passUnretained(event) }
         let flags = Self.modifiers(event.flags)
         let trace = diagnostics.deadline != nil && diagnostics.isActive(at: ProcessInfo.processInfo.systemUptime) &&
             Self.tracesShortcutInput(type: type, key: key, flags: flags,
                 isRepeat: event.getIntegerValueField(.keyboardEventAutorepeat) != 0)
         let traceStart = trace ? DispatchTime.now().uptimeNanoseconds : 0
-        let traceAwaiting = trace && processor.isAwaitingNeutral
-        let traceSynchronized = trace && processor.modifiers.synchronized
+        func tracedState() -> String {
+            let state: (waiting: Bool, synchronized: Bool)?
+            switch origin {
+            case .remote, .universalControl: state = remote.diagnosticState(for: evidence)
+            case .physicalFallback: state = (processor.isAwaitingNeutral, processor.modifiers.synchronized)
+            default:
+                state = !evidence.ownEvent && configuration.acceptsDestinationHID && evidence.isSystemHID ?
+                    (processor.isAwaitingNeutral, processor.modifiers.synchronized) : nil
+            }
+            guard let state else { return "unavailable" }
+            return "neutralWait=\(state.waiting),synchronized=\(state.synchronized)"
+        }
+        let traceBefore = trace ? tracedState() : ""
         let traceRawFlags = trace ? event.flags.rawValue : 0
         var traceResult = "source-filter"
+        var tracePolicy: Bool?
         defer {
             if trace {
                 // Bounded, opt-in metadata only. No characters, clipboard reads,
                 // file I/O or claims of event-to-physical-device correlation.
+                let route = InputDiagnostics.shortcutRoute(origin: origin, routing: configuration.inputRouting,
+                    destination: tracePolicy == nil ? nil : (deliveryContext ?? configuration.context),
+                    policyCurrent: tracePolicy)
                 let detail = "key=\(key) type=\(type.rawValue) flags=\(flags.rawValue) rawFlags=0x\(String(traceRawFlags, radix: 16)) " +
                     "source=\(evidence.processID)/\(evidence.stateID) origin=\(origin) target=\(recipient) " +
-                    "enabled=\(configuration.enabled) neutralWait=\(traceAwaiting)->\(processor.isAwaitingNeutral) " +
-                    "synchronized=\(traceSynchronized)->\(processor.modifiers.synchronized) result=\(traceResult)"
+                    "uptimeNs=\(traceStart) enabled=\(configuration.enabled) \(route) before=\(traceBefore) " +
+                    "after=\(tracedState()) result=\(traceResult)"
                 appendDiagnostic(rule: "input-shortcut", application: (deliveryContext ?? configuration.context).bundleID,
                     microseconds: Double(DispatchTime.now().uptimeNanoseconds - traceStart) / 1000, detail: detail)
                 if diagnosticDelivery == nil {
@@ -725,7 +903,7 @@ public final class InputEngine: @unchecked Sendable {
         // HID's default profile transports raw keys. This second stage runs only after
         // WindowServer identifies a recipient on this Mac. Never infer it from source focus.
         let destinationPhysical = !evidence.ownEvent &&
-            configuration.destinationSemantics && evidence.isSystemHID
+            configuration.acceptsDestinationHID && evidence.isSystemHID
         let physical = origin == .physicalFallback || destinationPhysical
         let incoming: Bool
         switch origin { case .remote, .universalControl: incoming = true; default: incoming = false }
@@ -733,12 +911,16 @@ public final class InputEngine: @unchecked Sendable {
             return Unmanaged.passUnretained(event)
         }
         traceResult = "recipient-filter"
+        let oldPhysicalCheck = processor.nextPhysicalCheck
+        let oldModifierDeadline = heldModifierDeadline
         // Keep release, remote expiry and neutral transitions immediate. Ordinary
         // local counters can wait until the next sampled edge or explicit pull.
         defer {
             let now = ProcessInfo.processInfo.systemUptime
-            if incoming || releaseCount > 0 || processor.isAwaitingNeutral || status.awaitingNeutral ||
-                (configuration.nativeMappingAwaitingNeutral && type != .keyDown) ||
+            if incoming || releaseCount > 0 || processor.isAwaitingNeutral != status.awaitingNeutral ||
+                oldPhysicalCheck != processor.nextPhysicalCheck || oldModifierDeadline != heldModifierDeadline ||
+                ((configuration.nativeMappingAwaitingNeutral || processor.isAwaitingNeutral) &&
+                 type == .flagsChanged && HardwareModifierGate.keys.contains(key)) ||
                 now - lastCounterTick >= (configuration.diagnostics ? 0.1 : 0.25) ||
                 now - lastAuthorizationCheck >= Self.keyEdgeAuthorizationInterval {
                 keyEdgeWake = true
@@ -758,10 +940,15 @@ public final class InputEngine: @unchecked Sendable {
         // Modifier edges and owned ups still reconcile state across missing recipients.
         // A new shortcut requires a known local recipient; only an existing native switcher
         // can accept another Tab while WindowServer has temporarily no App recipient.
-        let nativeTabHeld = physical ? appSwitch.isActive(for: (deliveryContext ?? configuration.context).processID) : remote.hasNativeAppSwitchSession(evidence)
-        if phase == .down && !DestinationSemanticPolicy.acceptsKeyDown(target: recipient,
-            foreground: configuration.context.processID, key: key, nativeTabHeld: nativeTabHeld) {
-            return Unmanaged.passUnretained(event)
+        let remoteNow = incoming ? ProcessInfo.processInfo.systemUptime : 0
+        if phase == .down {
+            let nativeTabHeld = recipient == 0 && key == 48 &&
+                (physical ? appSwitch.isActive(for: (deliveryContext ?? configuration.context).processID) :
+                    remote.hasNativeAppSwitchSession(evidence, now: remoteNow))
+            guard DestinationSemanticPolicy.acceptsKeyDown(target: recipient,
+                foreground: configuration.context.processID, key: key, nativeTabHeld: nativeTabHeld) else {
+                return Unmanaged.passUnretained(event)
+            }
         }
         if recipient > 0 {
             let resolved = DestinationSemanticPolicy.context(target: recipient,
@@ -769,7 +956,8 @@ public final class InputEngine: @unchecked Sendable {
             // Unknown modifier recipients still reconcile physical state. A new
             // key-down cannot borrow the foreground App's rules.
             if phase == .down && resolved == nil { return Unmanaged.passUnretained(event) }
-            if resolved?.clipboardOnly == true {
+            if resolved?.clipboardOnly == true || (recipient != configuration.context.processID && phase == .down &&
+                event.getIntegerValueField(.keyboardEventAutorepeat) == 0) {
                 requestRecipient(recipient, keyboard: true)
             }
             if let context = resolved,
@@ -784,31 +972,74 @@ public final class InputEngine: @unchecked Sendable {
         var normalized = KeyboardEvent(phase, keyCode: key, modifiers: flags,
                                        isRepeat: event.getIntegerValueField(.keyboardEventAutorepeat) != 0,
                                        modifierSide: side, modifierDown: down)
-        normalized.finderMovePending = actions.hasPendingFinderCut
+        normalized.timestamp = event.timestamp
+        normalized.allowsTranslation = policyReadable
+        if trace { tracePolicy = normalized.allowsTranslation }
+        let cutTicket = actions.currentCutTicket
+        normalized.finderMovePending = cutTicket != 0
         if calibrationInbox.observe(processID: evidence.processID, key: key, phase: phase, flags: flags, repeatKey: normalized.isRepeat) {
             notifyActivity()
         }
         traceResult = "processor"
-        var routed = physical ? RoutedInputDecision(destinationPhysical ? processor.processIndependentSource(normalized) : processor.process(normalized)) :
-            remote.process(normalized, evidence: evidence, now: ProcessInfo.processInfo.systemUptime)
+        // Retire a missing up before returning a fresh down for the same
+        // recipient. Never emit cleanup into another process after a switch.
+        func retire(_ key: UInt16, _ flags: Modifiers, _ pid: Int32) {
+            // A remote app switch may expire just before its timer fires.
+            // Match deliverReleases(): only its latched Command side belongs
+            // to the native session, never a keyUp in the receiving app.
+            if key == 54 || key == 55 {
+                guard let event = NativeSessionEmitter.prepare(type: .flagsChanged, keyCode: key,
+                                                               modifiers: flags, marker: marker) else {
+                    status.suppressedReleases &+= 1; return
+                }
+                event.post(tap: .cgSessionEventTap)
+                return
+            }
+            guard pid > 0, pid == recipient,
+                  let up = NativeSessionEmitter.prepare(type: .keyUp, keyCode: key, modifiers: flags, marker: marker) else {
+                status.suppressedReleases &+= 1; return
+            }
+            up.postToPid(pid)
+        }
+        var routed = physical ? RoutedInputDecision(destinationPhysical ?
+            processor.processIndependentSource(normalized, retire: retire) : processor.process(normalized, retire: retire)) :
+            remote.process(normalized, evidence: evidence, now: remoteNow, retire: retire)
         if physical {
             routed.decision = appSwitch.apply(routed.decision, event: normalized, state: processor.modifiers,
                                              target: (deliveryContext ?? configuration.context).processID)
+            if configuration.physicalBackend == .eventTap, phase == .flagsChanged, side != nil {
+                heldModifierDeadline = flags.isEmpty ? nil :
+                    ProcessInfo.processInfo.systemUptime + KeyboardEventProcessor.physicalReleaseDelay
+            }
         }
         var decision = routed.decision
+        if phase == .down, configuration.finderEnabled, configuration.context.bundleID == "com.apple.finder",
+           [UInt16(48), 115, 116, 119, 121, 123, 124, 125, 126, 17, 13, 0].contains(key) {
+            actions.observeFinderNavigation()
+        }
         if case .action(let action, let ruleID) = decision {
-            if localDelivery && actions.submit(action, context: configuration.context, source: routed.validity) {
+            if localDelivery && policyReadable && actionAuthority.isCurrent &&
+                actions.submit(action, context: configuration.context, source: routed.validity,
+                               authority: actionAuthority, expectedCut: cutTicket, ruleID: ruleID) {
                 if trace { traceResult = "queued:\(ruleID)" }
                 decision = .suppress
+            } else if action == .finder(.paste) && normalized.finderMovePending {
+                actions.noteRejectedAction()
+                decision = .suppress
+            } else if action == .finder(.cut) {
+                actions.observeNativeCopy(); actions.noteRejectedAction()
+                if physical { processor.rejectAction(keyCode: key) }
+                else { remote.rejectAction(keyCode: key, evidence: evidence) }
+                decision = .passThrough
             } else if routed.validity?.isCurrent != false,
                       let fallback = physical ? processor.fallbackForRejectedClipboardAction(keyCode: key) :
                         remote.fallbackForRejectedClipboardAction(keyCode: key, evidence: evidence) {
                 actions.observeNativeCopy()
                 decision = fallback
             } else {
-                if case .textNavigation = action {
-                    // Never leak a rejected Ctrl+Up into Mission Control. The
-                    // processor already owns a suppressed, paired key release.
+                actions.noteRejectedAction()
+                if case .textNavigation = action, key == 125 || key == 126 {
+                    // Never leak a rejected Ctrl+Up into Mission Control.
                     decision = .suppress
                 } else {
                     if physical { processor.rejectAction(keyCode: key) }
@@ -860,6 +1091,16 @@ public final class InputEngine: @unchecked Sendable {
                 diagnostics.isActive(at: ProcessInfo.processInfo.systemUptime) {
                 appendDiagnostic(rule: ruleID, application: (deliveryContext ?? configuration.context).bundleID,
                     microseconds: Double(DispatchTime.now().uptimeNanoseconds - start) / 1000)
+            }
+        }
+        if physical && phase == .down && configuration.physicalBackend == .eventTap {
+            // A submitted action owns the initial down even when its final
+            // decision is suppress. Discarded repeats and duplicate downs
+            // must not postpone a release check.
+            switch routed.decision {
+            case .rewrite, .action:
+                processor.trackPhysicalShortcut(key: key, now: ProcessInfo.processInfo.systemUptime)
+            default: break
             }
         }
         return result

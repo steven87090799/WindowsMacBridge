@@ -8,12 +8,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include <grp.h>
 
+#ifndef WMB_TRANSACTION_LOCK
+#define WMB_TRANSACTION_LOCK "/private/var/run/local.WindowsMacBridge.transaction"
+#endif
 #ifndef WMB_MANAGER_PATH
 #define WMB_MANAGER_PATH "/Applications/.Karabiner-VirtualHIDDevice-Manager.app/Contents/MacOS/Karabiner-VirtualHIDDevice-Manager"
 #endif
@@ -30,6 +34,18 @@ static int operation(const char *value) {
     return !strcmp(value,"activate") || !strcmp(value,"forceActivate") || !strcmp(value,"deactivate");
 }
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--lock-transaction")) {
+        // The verified installer shell owns descriptor 9. flock belongs to
+        // this open file description, including the shell's inherited copy.
+        // No pid file, timeout takeover, or unlink/recreate lock race.
+        struct stat opened, path;
+        if (fstat(9, &opened) || lstat(WMB_TRANSACTION_LOCK, &path) ||
+            !S_ISREG(opened.st_mode) || opened.st_uid != geteuid() ||
+            (opened.st_mode & 077) || opened.st_nlink != 1 ||
+            opened.st_dev != path.st_dev || opened.st_ino != path.st_ino) return 73;
+        if (flock(9, LOCK_EX | LOCK_NB)) return errno == EWOULDBLOCK ? 75 : 73;
+        return 0;
+    }
     // launchctl enters the console user's bootstrap context while retaining root.
     // Drop credentials here, without sudo's separate PTY/process group or a shell.
     if (argc == 4 && !strcmp(argv[1],"--child")) {

@@ -26,10 +26,17 @@ def verify(output, expected_sdk):
     return fields
 
 
+def verify_binary(binary, expected_sdk):
+    architectures = subprocess.check_output(["/usr/bin/lipo", "-archs", str(binary)], text=True).split()
+    if architectures != ["arm64"]:
+        raise ValueError("Expected a single arm64 slice, got " + str(architectures))
+    output = subprocess.check_output(["/usr/bin/vtool", "-show-build", str(binary)], text=True)
+    return {"architecture": architectures[0], **verify(output, expected_sdk)}
+
+
 if __name__ == "__main__":
     expected_sdk, *binaries = sys.argv[1:]
     if not binaries:
         raise SystemExit("Usage: verify-build-sdk.py SDK BINARY [BINARY ...]")
     for binary in binaries:
-        output = subprocess.check_output(["/usr/bin/vtool", "-show-build", binary], text=True)
-        print(binary, verify(output, expected_sdk))
+        print(binary, verify_binary(binary, expected_sdk))

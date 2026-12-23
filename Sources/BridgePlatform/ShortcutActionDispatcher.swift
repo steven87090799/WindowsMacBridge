@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import Carbon
 import BridgeCore
+import CryptoKit
 
 public struct SystemApplicationActivation: Sendable {
     private let action: @MainActor @Sendable () -> Void
@@ -24,8 +25,8 @@ public struct SystemApplicationActivation: Sendable {
 }
 
 /// A bounded mailbox separates the keyboard callback from AppKit, AX and pasteboard work.
-/// Only a pending Finder cut compares file URLs in memory. No text is read. Basic copy/paste
-/// rewrites bypass this mailbox; only Finder's file-move intent needs it.
+/// Finder keeps temporary target digests. Only an active cut compares clipboard file URLs
+/// in memory. Basic copy and ordinary paste bypass the mailbox. No text is read.
 public final class ShortcutActionDispatcher: @unchecked Sendable {
     private struct Request: Sendable {
         let action: ShortcutAction
@@ -35,7 +36,11 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
         let deadline: Double
         let source: SourceWorkToken?
         let cutTicket: UInt64
-        let windowTarget: FocusedWindowTarget?
+        var windowTarget: FocusedWindowTarget?
+        let authority: SourceWorkGate?
+        let ruleID: String
+        let permanentDeleteEnabled: Bool
+        var fileDigests: Set<Data>?
     }
     private let lock = NSLock()
     private var pending = [Request?](repeating: nil, count: 16)
@@ -43,6 +48,9 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
     private var writeIndex = 0
     private var count = 0
     private var scheduled = false
+    private var opening = 0
+    private let rejectionNotice = DeferredSignalMailbox()
+    private let finderChanges = DeferredSignalMailbox()
     private var clipboardPending = [Request?](repeating: nil, count: 16)
     private var clipboardReadIndex = 0, clipboardWriteIndex = 0, clipboardCount = 0
     private var clipboardScheduled = false
@@ -64,17 +72,22 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
     private let finderPasteboard: @MainActor @Sendable () -> NSPasteboard
     private let finderFocus: (@Sendable (Int32) async -> FinderFocus)?
     private let finderSelection: (@Sendable () -> [URL])?
+    private let finderFileReads = DispatchQueue(label: "WindowsMacBridge.finder.file-url", qos: .userInitiated)
+    @MainActor private var readingFileURLs = false
     private let textFocus: (@Sendable (Int32) async -> Bool)?
     @MainActor private var cut = FinderCutState()
     @MainActor private var armedCut: Request?
+    @MainActor private var copyOnlyTicket: UInt64?
     private let clipboardIntent = FinderClipboardIntent()
     public var hasPendingFinderCut: Bool { clipboardIntent.pending != 0 }
+    var currentCutTicket: UInt64 { clipboardIntent.pending }
     public func observeNativeCopy() { clipboardIntent.observeCopy() }
     private var rejected: UInt64 = 0
     private var focusedWindow: FocusedWindowTarget?
     @MainActor private lazy var windowObserver = ActiveWindowObserver { [weak self] target in
         self?.updateFocusedWindow(target)
     }
+    @MainActor var onFocusChange: (() -> Void)?
     @MainActor public var onScreenshot: (@MainActor @Sendable (ScreenshotKind, SourceWorkToken?) -> Void)?
     @MainActor var onStatusChange: (() -> Void)?
 
@@ -95,14 +108,35 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
         self.finderSelection = finderSelection
     }
 
-    @MainActor public func observeActiveWindow(processID: Int32) {
-        windowObserver.follow(processID: processID)
+    @MainActor public func observeActiveWindow(processID: Int32, finder: Bool = false) {
+        windowObserver.follow(processID: processID, finder: finder)
+    }
+    @MainActor var captureWindow: FocusedWindowTarget? {
+        lock.lock(); defer { lock.unlock() }
+        return focusedWindow
+    }
+    /// Revoke immediately, even while the main actor is waiting for Finder.
+    func observeFinderNavigation() {
+        guard finderChanges.offer(1) else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.windowObserver.refreshAfterInput()
+            _ = self.finderChanges.take()
+        }
     }
 
     @MainActor func updateFocusedWindow(_ target: FocusedWindowTarget?) {
-        lock.lock(); defer { lock.unlock() }
-        focusedWindow?.work.invalidate()
+        lock.lock()
+        // Initial AX discovery and its retries do not mean the user changed
+        // windows. A real transition first revokes the previous target.
+        let previous = focusedWindow
+        previous?.work.invalidate()
         focusedWindow = target
+        lock.unlock()
+        if let previous, target == nil || target?.processID != previous.processID ||
+            target.map({ !CFEqual($0.window, previous.window) }) == true {
+            onFocusChange?()
+        }
     }
 
     /// Per-device preferences invalidate local work without revoking a remote source.
@@ -122,8 +156,9 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
     @discardableResult public func update(context: ApplicationContext, enabled: Bool,
                                          finderEnabled: Bool = false,
                                          finderPermanentDeleteEnabled: Bool = false,
-                                         epoch: UInt64 = 0) -> Bool {
-        guard lock.try() else { return false }
+                                         epoch: UInt64 = 0, waitForLock: Bool = false) -> Bool {
+        if waitForLock { lock.lock() }
+        else if !lock.try() { return false }
         if self.context != context || self.enabled != enabled || self.finderEnabled != finderEnabled ||
             self.finderPermanentDeleteEnabled != finderPermanentDeleteEnabled ||
             self.epoch != epoch {
@@ -141,9 +176,19 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
         return message
     }
     public var rejectedCount: UInt64 { lock.lock(); defer { lock.unlock() }; return rejected }
-    var hasPendingWork: Bool { lock.lock(); defer { lock.unlock() }; return scheduled || clipboardScheduled }
+    var hasPendingWork: Bool { lock.lock(); defer { lock.unlock() }; return scheduled || clipboardScheduled || opening > 0 }
+    func noteRejectedAction() {
+        guard rejectionNotice.offer(1) else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.rejectionNotice.take() != 0 else { return }
+            self.report("未能確認目前目標或動作佇列已滿，已略過這次轉換。")
+            self.windowObserver.refreshAfterInput()
+        }
+    }
     /// try-lock only on the callback; on contention or overflow the request is dropped.
-    @discardableResult public func submit(_ action: ShortcutAction, context expected: ApplicationContext, source: SourceWorkToken? = nil) -> Bool {
+    @discardableResult public func submit(_ action: ShortcutAction, context expected: ApplicationContext,
+        source: SourceWorkToken? = nil, authority: SourceWorkGate? = nil,
+        expectedCut: UInt64? = nil, ruleID: String = "") -> Bool {
         guard lock.try() else { return false }
         let clipboard: Bool
         switch action { case .finder(.copy), .finder(.cut), .finder(.paste): clipboard = true; default: clipboard = false }
@@ -156,6 +201,15 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
                 rejected &+= 1; lock.unlock(); return false
             }
             windowTarget = target
+        } else if case .screenshot = action {
+            windowTarget = focusedWindow
+        } else if case .finder = action, finderFocus == nil, action != .finder(.copy), action != .finder(.goToFolder),
+                  action != .finder(.paste) || (expectedCut ?? clipboardIntent.pending) != 0 {
+            guard let target = focusedWindow, target.processID == expected.processID,
+                  target.work.isCurrent, target.finder != nil, !finderChanges.hasPending else {
+                rejected &+= 1; lock.unlock(); return false
+            }
+            windowTarget = target
         } else { windowTarget = nil }
         let lifetime: Double
         switch action {
@@ -163,12 +217,15 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
         case .system: lifetime = 10 // Native App startup can exceed a keyboard action's 0.6s lifetime.
         default: lifetime = 0.6
         }
-        if action == .finder(.copy) { clipboardIntent.observeCopy() }
-        let ticket = action == .finder(.cut) ? clipboardIntent.beginCut() : clipboardIntent.pending
+        if action == .finder(.copy) || action == .finder(.trash) || action == .finder(.permanentDelete) {
+            clipboardIntent.observeCopy()
+        }
+        let ticket = action == .finder(.cut) ? clipboardIntent.beginCut() : (expectedCut ?? clipboardIntent.pending)
         let request = Request(action: action, context: context, generation: generation,
                                      localGeneration: localGeneration,
                                      deadline: clock() + lifetime, source: source, cutTicket: ticket,
-                                     windowTarget: windowTarget)
+                                     windowTarget: windowTarget, authority: authority, ruleID: ruleID,
+                                     permanentDeleteEnabled: finderPermanentDeleteEnabled)
         let start: Bool
         if clipboard {
             clipboardPending[clipboardWriteIndex] = request
@@ -202,7 +259,9 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
             (request.source != nil || localGeneration == request.localGeneration) &&
             (ignoreDeadline || clock() < request.deadline)
         lock.unlock()
-        return current && (request.source?.validForAsyncWork ?? true) && (request.windowTarget?.work.isCurrent ?? true)
+        return current && (request.windowTarget?.finder == nil || !finderChanges.hasPending) &&
+            (request.authority?.isCurrent ?? true) &&
+            (request.source?.validForAsyncWork ?? true) && (request.windowTarget?.work.isCurrent ?? true)
     }
     @MainActor private func report(_ value: String) {
         lock.lock()
@@ -221,8 +280,14 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
     @MainActor private func drain(clipboard: Bool) async {
         while let request = pop(clipboard: clipboard) {
             guard allowed(request) else {
-                if request.action == .finder(.cut) { clipboardIntent.finish(request.cutTicket) }
-                pasteNormallyIfExpired(request)
+                if request.action == .finder(.cut) || request.action == .finder(.paste) {
+                    finishCut(request.cutTicket)
+                }
+                if allowed(request, ignoreDeadline: true) { report("動作已逾時，請確認焦點後再試。") }
+                else if case .finder = request.action, let target = request.windowTarget,
+                        !target.work.isCurrent || finderChanges.hasPending {
+                    report("Finder 目標已變更，已取消原本的操作。")
+                }
                 continue
             }
             switch request.action {
@@ -234,8 +299,11 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
                         TextNavigationFocusReader.read(pid: request.context.processID)
                     }.value
                 }
-                guard allowed(request), let output = action.output(textFocused: textFocused) else { continue }
-                _ = emit(output.keyCode, output.modifiers, request: request)
+                guard allowed(request), let output = action.output(textFocused: textFocused),
+                      emit(output.keyCode, output.modifiers, request: request) else {
+                    if allowed(request, ignoreDeadline: true) { report("無法及時確認文字焦點，已取消導覽。") }
+                    continue
+                }
             case .terminalCopyOrInterrupt: await performTerminalCopy(request)
             case .system(let action):
                 let bundle: String
@@ -244,12 +312,7 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
                 case .openSettings: bundle = "com.apple.systempreferences"
                 case .activityMonitor: bundle = "com.apple.ActivityMonitor"
                 }
-                do {
-                    let activation = try await (systemOpener ?? NativeSystemApplicationOpener()).open(bundleID: bundle)
-                    guard allowed(request) else { continue }
-                    if let activation { activation.activate() }
-                    else { report("找不到要求開啟的系統 App。") }
-                } catch { if allowed(request) { report("系統 App 開啟失敗。") } }
+                beginOpening(bundle, request: request)
             case .finder(let action): await performFinder(action, request: request)
             case .window(let action): await performWindow(action, request: request)
             case .screenshot(let kind): onScreenshot?(kind, request.source)
@@ -265,80 +328,159 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
         _ = terminalKeyEmitter?(8, .command, request.context) ?? emit(8, .command, request: request)
     }
 
-    @MainActor private func pasteNormallyIfExpired(_ request: Request) {
-        guard request.action == .finder(.paste), allowed(request, ignoreDeadline: true) else { return }
-        if armedCut == nil || armedCut?.source == request.source { clipboardIntent.finish(request.cutTicket) }
-        if emit(9, .command, request: request, ignoreDeadline: true) {
-            report("Finder 焦點確認逾時，已送出一般貼上。")
+    @MainActor private func beginOpening(_ bundle: String, request: Request) {
+        // NSWorkspace cannot withdraw a submitted launch. Keep at most two
+        // outstanding even if the OS never finishes, and never hold the AX lane.
+        lock.lock()
+        guard opening < 2 else { lock.unlock(); report("已有兩個系統 App 正在開啟。"); return }
+        opening += 1; lock.unlock()
+        let opener = systemOpener ?? NativeSystemApplicationOpener()
+        let gate = SourceWorkGate()
+        let timeout = Task { @MainActor [weak self] in
+            guard let seconds = self.map({ max(0, request.deadline - $0.clock()) }) else { return }
+            try? await Task.sleep(for: .seconds(seconds))
+            guard !Task.isCancelled, gate.isCurrent else { return }
+            gate.invalidate()
+            if self?.allowed(request, ignoreDeadline: true) == true { self?.report("開啟系統 App 逾時，已取消前景切換。") }
+        }
+        Task { @MainActor [weak self] in
+            defer { timeout.cancel(); self?.finishOpening() }
+            guard self?.allowed(request) == true else { return }
+            do {
+                let activation = try await opener.open(bundleID: bundle)
+                guard gate.isCurrent, let self, allowed(request) else { return }
+                if let activation { activation.activate() }
+                else { report("找不到要求開啟的系統 App。") }
+            } catch {
+                if gate.isCurrent && self?.allowed(request) == true { self?.report("系統 App 開啟失敗。") }
+            }
         }
     }
+    private func finishOpening() {
+        lock.lock(); opening -= 1; lock.unlock()
+    }
 
-    private func readFinderFocus(pid: Int32, cutting: Bool) async -> (FinderFocus, [URL]) {
+    private func readFinderFocus(_ request: Request, cutting: Bool) async -> (FinderFocus, [URL])? {
+        let pid = request.context.processID
         if let finderFocus { return (await finderFocus(pid), cutting ? finderSelection?() ?? [] : []) }
-        return await Task.detached(priority: .userInitiated) {
-            var selection: [URL]? = cutting ? [] : nil
-            let focus = FinderFocusReader.read(pid: pid, selection: &selection)
-            return (focus, selection ?? [])
+        guard let window = request.windowTarget, let baseline = window.finder else { return nil }
+        return await Task.detached(priority: .userInitiated) { () -> (FinderFocus, [URL])? in
+            guard window.work.isCurrent,
+                  let sample = FinderActionTarget.capture(pid: pid, window: window.window),
+                  baseline.matches(sample.target), window.work.isCurrent else { return nil }
+            return (sample.target.focus, cutting ? sample.selection : [])
         }.value
     }
 
-    @MainActor private func matchesSelection(_ urls: [URL], on board: NSPasteboard) -> Bool {
-        guard !urls.isEmpty, urls.count <= FinderFocusReader.selectionLimit,
-              let items = board.pasteboardItems, items.count == urls.count else { return false }
-        // Compare byte-exact local paths. No alias resolution, disk access or persisted names.
-        func path(_ url: URL) -> Data? {
-            guard url.isFileURL, (url.host ?? "").isEmpty, url.query == nil, url.fragment == nil,
-                  url.path.hasPrefix("/"), !url.path.utf8.contains(0) else { return nil }
-            return Data(url.path.utf8)
+    // Compare byte-exact local paths, without retaining file names in the
+    // ticket, resolving aliases or touching the filesystem.
+    private static func fileDigest(_ url: URL) -> Data? {
+        guard url.isFileURL, (url.host ?? "").isEmpty, url.query == nil, url.fragment == nil,
+              url.user == nil, url.password == nil, url.port == nil,
+              url.path.hasPrefix("/"), !url.path.utf8.contains(0) else { return nil }
+        return Data(SHA256.hash(data: Data(url.path.utf8)))
+    }
+
+    /// A promised file URL can synchronously block inside a provider. Reopen
+    /// by name on a dedicated queue and admit at most one read, even after a
+    /// timeout. No AppKit object or URL payload crosses back to the main actor.
+    @MainActor private func matchesSelection(_ digests: Set<Data>, on board: NSPasteboard, revision: Int,
+                                             request: Request, deadline: Double) async -> Bool {
+        let remaining = deadline - clock()
+        guard remaining > 0, !readingFileURLs, !digests.isEmpty,
+              digests.count <= FinderFocusReader.selectionLimit, !Task.isCancelled else { return false }
+        let name = board.name.rawValue
+        let work = SourceWorkGate()
+        let (results, completion) = AsyncStream<Bool>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let timeout = Task {
+            do { try await Task.sleep(for: .seconds(remaining)) } catch { return }
+            work.invalidate()
+            completion.finish()
         }
-        var expected = Set(urls.compactMap(path))
-        guard expected.count == urls.count else { return false }
-        for item in items {
-            guard let value = item.string(forType: .fileURL), let url = URL(string: value),
-                  let key = path(url), expected.remove(key) != nil else { return false }
+        defer { timeout.cancel(); work.invalidate(); completion.finish() }
+        readingFileURLs = true
+        finderFileReads.async { [weak self] in
+            let matches: Bool = autoreleasepool {
+                let board = NSPasteboard(name: .init(rawValue: name))
+                func valid() -> Bool {
+                    guard work.isCurrent, let self, self.clock() < deadline,
+                          self.clipboardIntent.isCurrent(request.cutTicket),
+                          self.isCurrent(request, ignoreDeadline: true) else { return false }
+                    return board.changeCount == revision
+                }
+                guard valid(), let items = board.pasteboardItems, items.count == digests.count else { return false }
+                var expected = digests
+                for item in items {
+                    guard valid(), let value = item.string(forType: .fileURL), valid(),
+                          value.utf8.count <= 32_768, let url = URL(string: value),
+                          let key = Self.fileDigest(url), expected.remove(key) != nil else { return false }
+                }
+                return expected.isEmpty && valid()
+            }
+            Task { @MainActor [weak self] in
+                self?.readingFileURLs = false
+                completion.yield(matches)
+                completion.finish()
+            }
         }
-        return expected.isEmpty
+        for await matches in results {
+            return matches && !Task.isCancelled && clock() < deadline
+        }
+        return false
+    }
+
+    /// A cancelled V must release the original target digests as well as the
+    /// atomic ticket. A later X may already own a different ticket.
+    @MainActor private func finishCut(_ ticket: UInt64) {
+        clipboardIntent.finish(ticket)
+        guard armedCut?.cutTicket == ticket else { return }
+        cut.cancel()
+        armedCut = nil
+        copyOnlyTicket = nil
     }
 
     @MainActor private func performFinder(_ action: FinderAction, request: Request) async {
         guard request.context.bundleID == "com.apple.finder" else { return }
+        if action == .goToFolder {
+            // This accelerator opens a prompt, even with no Finder selection.
+            _ = emit(5, [.command, .shift], request: request)
+            return
+        }
         let pid = request.context.processID
         let pasteboard = finderPasteboard()
-        let now = ProcessInfo.processInfo.systemUptime
         cut.synchronize(epoch: request.generation)
         if let armedCut, !clipboardIntent.isCurrent(armedCut.cutTicket) || !isCurrent(armedCut, ignoreDeadline: true) {
-            cut.cancel()
-            self.armedCut = nil
+            finishCut(armedCut.cutTicket)
         }
         if action == .copy {
             cut.cancel(); armedCut = nil
             _ = emit(8, .command, request: request); return
         }
-        if action == .paste, let armedCut, armedCut.source != request.source {
-            // Another keyboard stream may paste, but cannot consume this file move.
+        if action == .paste && request.cutTicket == 0 {
             _ = emit(9, .command, request: request); return
         }
-        if action == .paste && (request.cutTicket != armedCut?.cutTicket ||
-            !cut.validate(changeCount: pasteboard.changeCount, finderPID: pid, now: now)) {
-            clipboardIntent.finish(request.cutTicket)
-            _ = emit(9, .command, request: request); return
-        }
-        var (focus, selection) = await readFinderFocus(pid: pid, cutting: action == .cut)
-        if focus == .unknown, action == .cut || action == .paste,
-           allowed(request), clipboardIntent.isCurrent(request.cutTicket) {
-            // Finder can briefly leave its focus chain incomplete during tab navigation.
-            // Give AX one more read within the same authorized clipboard request.
-            try? await Task.sleep(for: .milliseconds(20))
-            if allowed(request), clipboardIntent.isCurrent(request.cutTicket) {
-                (focus, selection) = await readFinderFocus(pid: pid, cutting: action == .cut)
+        let expectedChange = (action == .cut || action == .paste) ? pasteboard.changeCount : 0
+        if action == .paste {
+            guard let armedCut, request.cutTicket == armedCut.cutTicket,
+                  clipboardIntent.isCurrent(request.cutTicket),
+                  cut.validate(changeCount: expectedChange, finderPID: pid, now: clock()) else {
+                finishCut(request.cutTicket)
+                report("原剪下未確認、已過期或剪貼簿已更新，未送出貼上。"); return
             }
         }
-        guard allowed(request), action != .cut || clipboardIntent.isCurrent(request.cutTicket) else {
-            if action == .cut { clipboardIntent.finish(request.cutTicket) }
-            pasteNormallyIfExpired(request)
+        var sample = await readFinderFocus(request, cutting: action == .cut)
+        if sample?.0 == .unknown, action == .cut || action == .paste,
+           allowed(request), clipboardIntent.isCurrent(request.cutTicket) {
+            sample = await readFinderFocus(request, cutting: action == .cut)
+        }
+        guard let (focus, selection) = sample, focus != .unknown, allowed(request),
+              (action != .cut && action != .paste) || (clipboardIntent.isCurrent(request.cutTicket) &&
+                                                        pasteboard.changeCount == expectedChange) else {
+            if action == .cut || action == .paste { finishCut(request.cutTicket) }
+            report("Finder 焦點、選取或剪貼簿已改變，或逾時無法核對，已取消本次動作。")
+            if request.windowTarget != nil { observeFinderNavigation() }
             return
         }
-        cut.observe(action)
         switch action {
         case .copy, .cut:
             cut.cancel()
@@ -350,58 +492,115 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
             // is required before it can authorize any move.
             let copiesFiles = action == .cut && FinderActionPolicy.inFileView(focus)
             let key: UInt16 = action == .cut && !copiesFiles ? 7 : 8
-            guard emit(key, .command, request: request) else { return }
-            guard copiesFiles else {
-                if focus != .text { report("Finder 未確認檔案區域，已送出原生剪下。") }
-                return
-            }
-            guard !selection.isEmpty else {
-                report("無法核對 Finder 選取項目，僅複製。")
-                return
+            guard copiesFiles || focus == .text else { report("無法確認剪下目標。"); return }
+            guard clipboardIntent.isCurrent(request.cutTicket), emit(key, .command, request: request) else { return }
+            // The original target is no longer needed after dispatch. Changing
+            // tabs before V is intentional. Only a verified board can arm X.
+            var dispatched = request
+            dispatched.windowTarget = nil
+            let acknowledgementDeadline = clock() + 0.4
+            if copiesFiles {
+                guard !selection.isEmpty, selection.count <= FinderFocusReader.selectionLimit else {
+                    report("無法核對 Finder 選取項目，僅複製。")
+                    return
+                }
+                let files = Set(selection.compactMap(Self.fileDigest))
+                guard files.count == selection.count else { report("無法核對檔案來源，僅複製。"); return }
+                dispatched.fileDigests = files
             }
             // Copy was already sent inside the request lifetime. Give its
             // metadata a separate bounded wait, while still checking the same
             // source, foreground, authorization and cancellation on every read.
             for _ in 0..<20 {
-                try? await Task.sleep(for: .milliseconds(20))
-                guard isCurrent(request, ignoreDeadline: true), clipboardIntent.isCurrent(request.cutTicket) else {
+                do { try await Task.sleep(for: .milliseconds(20)) } catch { return }
+                guard clock() < acknowledgementDeadline, allowed(dispatched, ignoreDeadline: true),
+                      clipboardIntent.isCurrent(request.cutTicket) else {
                     report("Finder 剪下已取消。")
                     return
                 }
                 let changed = pasteboard.changeCount
                 if changed == before { continue }
-                guard changed == before + 1 else {
+                guard before < Int.max, changed == before + 1 else {
                     report("Finder 剪下未建立：剪貼簿來源無法確認。")
                     return
                 }
                 // Finder may publish the file type after its new revision is
                 // first visible. Never accept it across a second revision.
-                guard pasteboard.types?.contains(.fileURL) == true, pasteboard.changeCount == changed else { continue }
-                guard matchesSelection(selection, on: pasteboard), allowed(request, ignoreDeadline: true),
-                      clipboardIntent.isCurrent(request.cutTicket), pasteboard.changeCount == changed else {
+                guard !copiesFiles || pasteboard.types?.contains(.fileURL) == true, pasteboard.changeCount == changed else { continue }
+                if let files = dispatched.fileDigests {
+                    guard await matchesSelection(files, on: pasteboard, revision: changed, request: dispatched,
+                                                 deadline: acknowledgementDeadline) else {
+                        report("無法及時核對 Finder 選取與剪貼簿，僅複製。")
+                        return
+                    }
+                }
+                guard allowed(dispatched, ignoreDeadline: true), clipboardIntent.isCurrent(request.cutTicket),
+                      pasteboard.changeCount == changed, clock() < acknowledgementDeadline else {
                     report("剪貼簿與 Finder 選取項目無法核對，僅複製。")
                     return
                 }
-                cut.arm(changeCount: changed, finderPID: pid, now: ProcessInfo.processInfo.systemUptime)
-                armedCut = request
-                report("Finder 檔案已複製，等待移動貼上（5 分鐘內有效）。")
+                cut.arm(changeCount: changed, finderPID: pid, now: clock())
+                armedCut = dispatched
+                copyOnlyTicket = copiesFiles ? nil : request.cutTicket
+                if !copiesFiles { report("已確認文字剪下後的剪貼簿更新。") }
+                else if request.source == nil { report("Finder 檔案已複製，移動資格最長 5 分鐘。") }
+                else { report("Finder 檔案已複製，移動資格最長 5 分鐘。使用遠端桌面時，鍵盤閒置滿 60 秒請重新剪下。") }
                 return
             }
             report("Finder 未確認有可移動的檔案，已清除剪下標記。")
         case .paste:
-            let count = pasteboard.changeCount
-            // A destination folder may have no selection. The armed file clipboard and
-            // Finder PID are the move authority; text editing always gets ordinary paste.
-            let move = FinderActionPolicy.allowsMove(focus: focus) && pasteboard.types?.contains(.fileURL) == true &&
-                clipboardIntent.isCurrent(request.cutTicket) && armedCut.map { isCurrent($0, ignoreDeadline: true) } == true &&
-                cut.consume(changeCount: count, finderPID: pid, now: ProcessInfo.processInfo.systemUptime)
-            cut.cancel()
-            clipboardIntent.finish(request.cutTicket); armedCut = nil
-            guard pasteboard.changeCount == count else { report("剪貼簿已改變，取消本次貼上。"); return }
-            if emit(9, move ? [.command, .option] : .command, request: request) {
-                if move { report("已送出 Finder 移動請求；由 Finder 處理確認與結果。") }
-                else if focus == .unknown { report("Finder 焦點尚未確認，已送出一般貼上。") }
-                else { report("已送出 Finder 貼上請求。") }
+            guard let armedCut, armedCut.cutTicket == request.cutTicket,
+                  isCurrent(armedCut, ignoreDeadline: true), clipboardIntent.isCurrent(request.cutTicket),
+                  cut.validate(changeCount: expectedChange, finderPID: pid, now: clock()),
+                  pasteboard.changeCount == expectedChange else {
+                finishCut(request.cutTicket)
+                report("來源或剪貼簿已改變，已取消貼上。"); return
+            }
+            let sameSource = armedCut.source == request.source
+            let move = sameSource && copyOnlyTicket != request.cutTicket && FinderActionPolicy.allowsMove(focus: focus)
+            guard !move || pasteboard.types?.contains(.fileURL) == true,
+                  clipboardIntent.isCurrent(request.cutTicket), pasteboard.changeCount == expectedChange,
+                  allowed(request) else {
+                finishCut(request.cutTicket)
+                report("檔案版本或焦點已改變，已取消貼上。"); return
+            }
+            if move {
+                guard let files = armedCut.fileDigests,
+                      await matchesSelection(files, on: pasteboard, revision: expectedChange,
+                                             request: request, deadline: request.deadline) else {
+                    finishCut(request.cutTicket)
+                    report("無法再次核對剪下檔案，已取消移動。")
+                    return
+                }
+                // A promised URL may have taken most of the request lifetime.
+                // A tab change need not have delivered an AX notification.
+                // Re-read the window, folder, focused element and selection
+                // against the original V target, without extending its deadline.
+                guard clipboardIntent.isCurrent(request.cutTicket), allowed(request),
+                      isCurrent(armedCut, ignoreDeadline: true),
+                      pasteboard.changeCount == expectedChange,
+                      await readFinderFocus(request, cutting: false)?.0 == focus else {
+                    finishCut(request.cutTicket)
+                    report("移動前無法確認原本的 Finder 目標，已取消貼上。")
+                    if request.windowTarget != nil { observeFinderNavigation() }
+                    return
+                }
+            }
+            let sent = emit(9, move ? [.command, .option] : .command, request: request) {
+                // Both the slow provider and the final permission check can
+                // outlive the ticket. Read the revision before checking time.
+                guard pasteboard.changeCount == expectedChange, self.isCurrent(request),
+                      self.armedCut?.cutTicket == request.cutTicket,
+                      self.isCurrent(armedCut, ignoreDeadline: true),
+                      self.cut.validate(changeCount: expectedChange, finderPID: pid, now: self.clock()) else { return false }
+                return sameSource ? self.clipboardIntent.consume(request.cutTicket) :
+                    self.clipboardIntent.isCurrent(request.cutTicket)
+            }
+            if sameSource || !sent { finishCut(request.cutTicket) }
+            if sent {
+                report(move ? "已送出 Finder 移動請求，請在 Finder 確認結果。" : "已送出 Finder 貼上請求。")
+            } else {
+                report("貼上前狀態已改變，已取消。")
             }
         case .open:
             _ = emit(focus == .files ? 31 : 36, focus == .files ? .command : [], request: request)
@@ -409,11 +608,15 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
             if focus == .files { _ = emit(36, [], request: request) }
             else { report("F2 改名略過：焦點不是可確認的檔案列表。") }
         case .trash:
-            let output = FinderActionPolicy.deleteOutput(focus: focus)
-            _ = emit(output.keyCode, output.modifiers, request: request)
+            guard focus == .files || focus == .text else { report("無法確認刪除目標，已略過。"); return }
+            if focus == .text && request.ruleID == "finder.deleteCtrlD" {
+                _ = emit(2, .control, request: request)
+            } else {
+                let output = FinderActionPolicy.deleteOutput(focus: focus)
+                _ = emit(output.keyCode, output.modifiers, request: request)
+            }
         case .permanentDelete:
-            cut.cancel()
-            guard finderPermanentDeleteEnabled, focus == .files else {
+            guard request.permanentDeleteEnabled, focus == .files else {
                 report("永久刪除略過：設定未啟用或焦點不是檔案列表。"); return
             }
             // Finder's own Delete Immediately (Option-Command-Delete) always asks
@@ -429,8 +632,7 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
         case .newFolder:
             if FinderActionPolicy.inFileView(focus) { _ = emit(45, [.command, .shift], request: request) }
             else { report("新增資料夾略過：焦點不是可確認的 Finder 視窗。") }
-        case .goToFolder:
-            _ = emit(5, [.command, .shift], request: request)
+        case .goToFolder: return // Handled without an AX selection above.
         }
     }
 
@@ -450,16 +652,20 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
     }
     /// Complete key pairs, private source, marker and target PID. No global held modifiers.
     @MainActor private func emit(_ key: UInt16, _ modifiers: Modifiers, request: Request,
-                                 ignoreDeadline: Bool = false) -> Bool {
+                                 ignoreDeadline: Bool = false, beforePost: () -> Bool = { true }) -> Bool {
         guard allowed(request, ignoreDeadline: ignoreDeadline) else { return false }
-        if let keyEmitter { return keyEmitter(key, modifiers, request.context) }
+        if let keyEmitter { return beforePost() && keyEmitter(key, modifiers, request.context) }
         guard let source = CGEventSource(stateID: .privateState),
               let down = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: true),
               let up = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: false) else { return false }
         for event in [down, up] {
             EventRewriter.apply(to: event, keyCode: key, modifiers: modifiers, marker: marker)
-            event.postToPid(request.context.processID)
         }
+        // Consume the move ticket after event preparation, immediately before
+        // down. Never split a pair or retry after handing it to Finder.
+        guard beforePost() else { return false }
+        down.postToPid(request.context.processID)
+        up.postToPid(request.context.processID)
         return true
     }
 }
@@ -504,8 +710,8 @@ enum FinderFocusReader {
         return chain[...index].contains(where: \.hasFileSelection) ? .files : .folder
     }
 
-    /// Capture a bounded, complete URL set only during explicit Finder cut.
-    /// Never inspect selected text, filenames from labels, or document values.
+    /// Bound the selection used to identify a file action. Never inspect
+    /// selected text or infer filenames from accessibility labels.
     static let selectionLimit = 128
     /// Finder on macOS 27 can expose AXList → selected AXGroup → AXImage.
     /// Follow only a single unambiguous wrapper, never arbitrary descendants.
@@ -576,9 +782,7 @@ enum FinderFocusReader {
                    AXUIElementCopyAttributeValues(element, kAXSelectedChildrenAttribute as CFString, 0, 1, &sample) == .success,
                    let selected = (sample as? [AXUIElement])?.first {
                     AXUIElementSetMessagingTimeout(selected, 0.01)
-                    var url: CFTypeRef?
-                    if AXUIElementCopyAttributeValue(selected, kAXURLAttribute as CFString, &url) == .success,
-                       let value = url as? URL, value.isFileURL {
+                    if selectedFileURL(selected, deadline: deadline) != nil {
                         node.selectedFileURL = true
                     } else if node.isIconView {
                         // Finder icon view can expose a selected file image without AXURL.

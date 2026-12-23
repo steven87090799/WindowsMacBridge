@@ -22,21 +22,32 @@ public final class InputSourceStatisticsStore {
     private let maximumRecentTimes = 20
     private let migrationKey = "inputSource.diagnostics.previousStatisticsMigrationCompleted"
     private let importedKey = "inputSource.diagnostics.previousStatisticsImported"
+    private let contributionKey = "inputSource.diagnostics.previousStatistics.v2"
 
     public init(defaults: UserDefaults) { self.defaults = defaults }
 
-    public var previousStatisticsMigrationCompleted: Bool { defaults.bool(forKey: migrationKey) }
+    public var previousStatisticsMigrationCompleted: Bool {
+        defaults.dictionary(forKey: contributionKey) != nil ||
+            defaults.bool(forKey: migrationKey) || defaults.bool(forKey: importedKey)
+    }
 
     public var snapshot: InputSourceStatistics {
         var result = InputSourceStatistics()
-        result.automaticCorrections = count("automaticCorrectionCount")
-        result.failedSelections = count("failedSelectionCount")
-        result.secureInputWaits = count("secureInputWaitCount")
-        result.vChewingRestores = count("vChewingRestoreCount")
+        let imported = defaults.dictionary(forKey: contributionKey)
+        func total(_ name: String) -> Int { Self.add(count(name), Self.boundedCount(imported?[name])) }
+        result.automaticCorrections = total("automaticCorrectionCount")
+        result.failedSelections = total("failedSelectionCount")
+        result.secureInputWaits = total("secureInputWaitCount")
+        result.vChewingRestores = total("vChewingRestoreCount")
         result.preservedExternalSelections = count("preservedExternalSelectionCount")
         result.lastSuccessfulSelection = Self.validDate(defaults.object(forKey: prefix + "lastSuccessfulSelectionAt"))
-        result.recentVChewingRestores = recentTimes
-        result.previousStatisticsImported = defaults.bool(forKey: importedKey)
+        if let date = Self.validDate(imported?["lastSuccessfulSelectionAt"]) {
+            result.lastSuccessfulSelection = max(result.lastSuccessfulSelection ?? date, date)
+        }
+        let oldTimes = Self.dates(imported?["recentVChewingRestoreTimes"], limit: maximumRecentTimes)
+        result.recentVChewingRestores = oldTimes.isEmpty ? recentTimes :
+            Array(Set(recentTimes + oldTimes).sorted().suffix(maximumRecentTimes))
+        result.previousStatisticsImported = imported.map { !$0.isEmpty } ?? defaults.bool(forKey: importedKey)
         return result
     }
 
@@ -45,27 +56,23 @@ public final class InputSourceStatisticsStore {
     @discardableResult public func importPreviousStatistics(_ previous: [String: Any]?) -> Bool {
         guard !previousStatisticsMigrationCompleted else { return false }
         let previous = previous ?? [:]
-        var imported = false
+        // Keep the contribution separate from live counters. Its presence (even
+        // an empty dictionary) completes the import in the same defaults write.
+        var imported: [String: Any] = [:]
         for name in ["automaticCorrectionCount", "failedSelectionCount", "secureInputWaitCount", "vChewingRestoreCount"] {
             let raw = previous["diagnostics." + name]
             guard Self.isValidCount(raw) else { continue }
-            defaults.set(Self.add(count(name), Self.boundedCount(raw)), forKey: prefix + name)
-            imported = true
+            imported[name] = Self.boundedCount(raw)
         }
         if let oldDate = Self.validDate(previous["diagnostics.lastSuccessfulSelectionAt"]) {
-            let current = snapshot.lastSuccessfulSelection
-            defaults.set(max(current ?? oldDate, oldDate), forKey: prefix + "lastSuccessfulSelectionAt")
-            imported = true
+            imported["lastSuccessfulSelectionAt"] = oldDate
         }
         let oldTimes = Self.dates(previous["diagnostics.recentVChewingRestoreTimes"], limit: maximumRecentTimes)
-        if !oldTimes.isEmpty {
-            let merged = Array(Set(recentTimes + oldTimes)).sorted().suffix(maximumRecentTimes)
-            defaults.set(Array(merged), forKey: prefix + "recentVChewingRestoreTimes")
-            imported = true
-        }
-        defaults.set(imported, forKey: importedKey)
+        if !oldTimes.isEmpty { imported["recentVChewingRestoreTimes"] = oldTimes }
+        defaults.set(imported, forKey: contributionKey)
+        // Older versions should skip importing again after a downgrade.
         defaults.set(true, forKey: migrationKey)
-        return imported
+        return !imported.isEmpty
     }
 
     public func recordSelectionSuccess(automatic: Bool, restoredVChewing: Bool, at date: Date) {

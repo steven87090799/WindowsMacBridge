@@ -37,6 +37,8 @@ final class GuardController {
 
     private var machine: GuardStateMachine
     private var observer: UnsafeMutableRawPointer?
+    // Offline fixtures drive the same handlers directly without registering with TIS.
+    let observesSystem: Bool
     private var selectedSourceObserver: NSObjectProtocol?
     private var appActiveObserver: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
@@ -49,6 +51,7 @@ final class GuardController {
     private var startupWork: DispatchWorkItem?
     private var verificationWork: DispatchWorkItem?
     private var correctionCooldownWork: DispatchWorkItem?
+    private var cooldownEpoch: UInt64 = 0
 
     private var secureRecoveryTimer: DispatchSourceTimer?
     private var secureRecoveryPollIndex = 0
@@ -86,6 +89,7 @@ final class GuardController {
          isEnabled: Bool = AppSettings.guardEnabled,
          preferences: UserDefaults = .standard, metrics: DiagnosticMetrics = .shared,
          log: @escaping (String) -> Void = FileLogger.shared.log,
+         observesSystem: Bool = true,
          secureInputEnabled: @escaping () -> Bool = { IsSecureEventInputEnabled() },
          secureRecoveryDelays: [Double] = Configuration.secureInputPollDelaysSeconds.map(Double.init)) {
         self.secureRecoveryDelays = secureRecoveryDelays.isEmpty ? [2] : secureRecoveryDelays
@@ -95,6 +99,7 @@ final class GuardController {
         self.detectionPause = AppSettings.detectionPause(in: preferences)
         self.inputSources = inputSources
         self.selectionStore = selectionStore
+        self.observesSystem = observesSystem
         self.secureInputEnabled = secureInputEnabled
         machine = GuardStateMachine(
             isEnabled: isEnabled,
@@ -184,7 +189,7 @@ final class GuardController {
     }
 
     func prepareForLaunch() {
-        guard !workspaceObserversInstalled else { return }
+        guard observesSystem, !workspaceObserversInstalled else { return }
         installWorkspaceObservers()
         workspaceObserversInstalled = true
     }
@@ -195,7 +200,7 @@ final class GuardController {
         prepareForLaunch()
 
         self.log("Guard started; target: \(desired.rawValue)")
-        installTISObservers()
+        if observesSystem { installTISObservers() }
         _ = inputSources.rediscover(); discoveryStale = false
         lastObservedIdentifier = inputSources.currentIdentifier
         schedulePauseRecovery()
@@ -215,7 +220,7 @@ final class GuardController {
             self.observer = nil
         }
 
-        removeWorkspaceObservers()
+        if workspaceObserversInstalled { removeWorkspaceObservers() }
         cancelScheduledWork()
         cancelCorrectionCooldownWork()
         pauseGeneration += 1
@@ -243,6 +248,7 @@ final class GuardController {
 
     func reconcileAfterHostPolicyChange() {
         guard automaticReconciliationAllowed else { return }
+        if let until = correctionCooldownUntil { scheduleCorrectionCooldownRecovery(until: until) }
         reconcileObservedSource()
         onStateChange?()
     }
@@ -264,6 +270,17 @@ final class GuardController {
     }
 
     func toggleDesiredSource() {
+        guard isStarted, !isEnvironmentSuspended, selectionAllowed() else { return }
+        // An enabled-source notification may still be waiting on this same
+        // queue. Refresh before deriving a new target, not after saving it.
+        if discoveryStale || notifications.hasPending {
+            _ = inputSources.rediscover(); discoveryStale = false
+        }
+        guard !isEnvironmentSuspended, selectionAllowed() else { return }
+        if pendingExplicitSelection != nil || (pendingInternalSourceID != nil && !pendingSelectionWasAutomatic) {
+            request(desired == .vChewing ? .abc : .vChewing)
+            return
+        }
         // With Guard disabled, system-menu changes are allowed and may differ
         // from our last target. Toggle the actual source in that case too.
         let current = InputSourceManager.observedSource(identifier: inputSources.currentIdentifier,
@@ -1054,9 +1071,10 @@ final class GuardController {
         guard correctionCooldownWork == nil else { return }
 
         let delay = max(0, until.timeIntervalSinceNow)
-        let epoch = workEpoch
+        cooldownEpoch &+= 1
+        let epoch = cooldownEpoch
         let work = DispatchWorkItem { [weak self] in
-            guard let self, self.workEpoch == epoch, self.isStarted else { return }
+            guard let self, self.cooldownEpoch == epoch, self.isStarted else { return }
 
             self.correctionCooldownWork = nil
             guard !self.isEnvironmentSuspended else { return }
@@ -1091,6 +1109,7 @@ final class GuardController {
     }
 
     private func cancelCorrectionCooldownWork() {
+        cooldownEpoch &+= 1
         correctionCooldownWork?.cancel()
         correctionCooldownWork = nil
     }
@@ -1128,6 +1147,7 @@ final class GuardController {
 
         shouldReconcileAfterWake = false
         startupRetryCount = 0
+        if let until = correctionCooldownUntil { scheduleCorrectionCooldownRecovery(until: until) }
         if isEnabled { self.log("Background work resumed: \(logMessage)") }
         refreshAndReconcile(reason: logMessage)
     }

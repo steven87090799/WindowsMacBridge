@@ -7,6 +7,7 @@ import BridgeCore
     private final class Application: RunningApplicationInfo {
         var pid: Int32
         var isTerminated = false
+        var launchDate: Date?
         var bundleIdentifier: String?
         var executableURL: URL? = URL(fileURLWithPath: "/Applications/Test.app/Contents/MacOS/Test")
         var name: String = "Test"
@@ -31,6 +32,56 @@ import BridgeCore
         }
     }
 
+    @Test func pidReuseEvenWithTheSameBundleInvalidatesTheOldIdentity() throws {
+        let app = Application(7)
+        app.launchDate = Date(timeIntervalSinceReferenceDate: 100)
+        let old = try #require(RunningApplicationSnapshot.resolve(app, registry: nil, overrides: [:]))
+        app.launchDate = Date(timeIntervalSinceReferenceDate: 200)
+        let new = try #require(RunningApplicationSnapshot.resolve(app, registry: nil, overrides: [:]))
+        #expect(new.replacesProcess(old) && !new.replacesProcess(new))
+        #expect(old.launchTime == 100 && new.launchTime == 200)
+    }
+
+    @Test func incrementalSnapshotsRetainLiveProtectedAppsAndSweepMissedExits() {
+        let protected = ApplicationContext(processID: 50_000, mode: .remoteWindows)
+        var index = RecipientContextIndex([protected.processID: protected])
+        var peak = 0
+        for pid: Int32 in 1...10_000 {
+            var lookups = 0
+            index.update(pid, with: .init(processID: pid, mode: .macOS)) { old in
+                lookups += 1
+                return old == protected.processID ? protected : nil
+            }
+            #expect(lookups <= 2)
+            peak = max(peak, index.entries.count)
+        }
+        #expect(peak <= 4 && index.entries[protected.processID] == protected)
+        #expect(index.entries[10_000]?.processID == 10_000)
+    }
+
+    @Test(arguments: [false, true])
+    func shortLivedHelpersAreRecheckedWithoutEvictingLongLivedRecipients(surviveFirstCheck: Bool) {
+        let live = Dictionary(uniqueKeysWithValues: (Int32(1)...512).map {
+            ($0, ApplicationContext(processID: $0, mode: .virtualMachine))
+        })
+        var index = RecipientContextIndex(live)
+        var peak = 0, maxLookups = 0
+        for pid: Int32 in 513...10_512 {
+            var lookups = 0
+            index.update(pid, with: .init(processID: pid, mode: .macOS)) { old in
+                lookups += 1
+                if let resident = live[old] { return resident }
+                return surviveFirstCheck && old == pid - 1 ? .init(processID: old, mode: .macOS) : nil
+            }
+            peak = max(peak, index.entries.count)
+            maxLookups = max(maxLookups, lookups)
+        }
+        let shortLived = surviveFirstCheck ? 2 : 1
+        #expect(peak == live.count + shortLived && maxLookups <= shortLived + 1)
+        #expect(live.allSatisfy { index.entries[$0.key] == $0.value })
+        #expect(index.entries[10_512]?.processID == 10_512)
+    }
+
     @Test func reportedDuplicateMinusOneEntriesDoNotCrashOrDiscardLiveRecipients() throws {
         let registry = try ApplicationRegistry()
         let result = RunningApplicationSnapshot.collect([
@@ -40,6 +91,57 @@ import BridgeCore
         #expect(result[42]?.mode == .macOS && result[73]?.mode == .terminal)
         let recipient = DestinationSemanticPolicy.context(target: 73, foreground: .init(processID: 42), recipients: result)
         #expect(recipient?.bundleID == "com.apple.Terminal" && recipient?.mode == .terminal)
+    }
+
+    @Test func delayedExitsCannotAccumulateBehindLongLivedApplications() {
+        let residents = Dictionary(uniqueKeysWithValues: (Int32(1)...512).map {
+            ($0, ApplicationContext(processID: $0, mode: .virtualMachine))
+        })
+        var index = RecipientContextIndex(residents)
+        var peak = 0, maximumChecks = 0
+        for pid: Int32 in 513...10_512 {
+            var checks = 0
+            index.update(pid, with: .init(processID: pid, mode: .macOS)) { old in
+                checks += 1
+                if let live = residents[old] { return live }
+                // The exit notification was lost after several dozen launches.
+                return pid - old <= 32 ? .init(processID: old, mode: .macOS) : nil
+            }
+            peak = max(peak, index.entries.count)
+            maximumChecks = max(maximumChecks, checks)
+        }
+        #expect(peak <= residents.count + 64)
+        #expect(maximumChecks <= 3)
+        #expect(residents.allSatisfy { index.entries[$0.key] == $0.value })
+        #expect(index.entries[10_512]?.processID == 10_512)
+    }
+
+    @Test func unknownExitRechecksCurrentOccupantAndDrainsStaleEntriesWithoutNewLaunches() {
+        var old = ApplicationContext(processID: 1, mode: .macOS)
+        old.launchTime = 1
+        var replacement = ApplicationContext(processID: 1, mode: .remoteWindows)
+        replacement.launchTime = 2
+        let vm = ApplicationContext(processID: 2, mode: .virtualMachine)
+        var index = RecipientContextIndex([1: old, 2: vm])
+        for pid: Int32 in 3...130 {
+            index.update(pid, with: .init(processID: pid, mode: .macOS)) { other in
+                if other == 1 { return old }
+                if other == 2 { return vm }
+                return .init(processID: other, mode: .macOS)
+            }
+        }
+        let live = [Int32(1): replacement, Int32(2): vm]
+        var changed = false
+        for _ in 0..<128 {
+            var checks = 0
+            if index.reviewAfterUnknownExit(recheck: { pid in
+                checks += 1
+                return live[pid]
+            }) { changed = true }
+            #expect(checks <= 3)
+        }
+        #expect(changed && index.entries == live)
+        #expect(!index.reviewAfterUnknownExit { live[$0] })
     }
 
     @Test func nonpositiveAndTerminatedProcessesAreSkippedBeforeReadingMetadata() {

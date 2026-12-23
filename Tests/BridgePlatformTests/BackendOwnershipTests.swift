@@ -25,6 +25,56 @@ private final class OfflineHelper: NSObject, HIDHelperProtocol, NSXPCListenerDel
 }
 
 @MainActor struct BackendOwnershipTests {
+    @Test func unidentifiableForegroundCannotAcquireCapture() {
+        var connections = 0
+        let helper = OfflineHelper()
+        let listener = NSXPCListener.anonymous(); listener.delegate = helper; listener.resume()
+        defer { listener.invalidate() }
+        let client = HIDBackendClient(connectionFactory: {
+            connections += 1
+            return NSXPCConnection(listenerEndpoint: listener.endpoint)
+        })
+        client.start()
+        var config = EngineConfiguration(); config.enabled = true
+        for bundle in ["", String(repeating: "x", count: 257)] {
+            config.context = .init(processID: 123, bundleID: bundle, mode: .macOS)
+            client.update(config, active: true)
+        }
+        #expect(connections == 0 && !client.hasOwnership && !client.hasFreshVerifiedStatus)
+        client.stop()
+    }
+    @Test func statusBurstHasOnlyOneWakeAndKeepsEmergencyPause() throws {
+        let inbox = HIDStatusInbox()
+        var status = HIDStatus()
+        status.permissions = true; status.driverReady = true
+        let normal = try JSONEncoder().encode(status)
+        #expect(!inbox.offer(Data(repeating: 0, count: 16385), generation: 3))
+        #expect(inbox.offer(normal, generation: 3))
+        status.emergencyPaused = true
+        let paused = try JSONEncoder().encode(status)
+        #expect(!inbox.offer(paused, generation: 3))
+        for _ in 0..<128 { #expect(!inbox.offer(normal, generation: 3)) }
+        let samples = inbox.take()
+        #expect(samples.map(\.status.emergencyPaused) == [true, false])
+        #expect(inbox.take().isEmpty && inbox.offer(normal, generation: 4))
+        #expect(!inbox.offer(paused, generation: 3))
+        #expect(inbox.take().map(\.generation) == [4])
+    }
+    @Test func coalescedProtectiveTransitionDoesNotDependOnClockResolution() throws {
+        let inbox = HIDStatusInbox()
+        var status = HIDStatus()
+        status.permissions = true; status.driverReady = true
+        let normal = try JSONEncoder().encode(status)
+        status.emergencyPaused = true
+        let paused = try JSONEncoder().encode(status)
+        #expect(inbox.offer(paused, generation: 7, received: 123))
+        #expect(!inbox.offer(normal, generation: 7, received: 123))
+        #expect(inbox.take().map(\.status.emergencyPaused) == [true, false])
+        #expect(inbox.offer(paused, generation: 7, received: 124))
+        #expect(!inbox.offer(paused, generation: 7, received: 124))
+        #expect(inbox.take().map(\.status.emergencyPaused) == [true])
+        #expect(inbox.take().isEmpty)
+    }
     @Test func permissionProbeTransportFailureReturnsUnknownWithoutCapturing() async {
         let client = HIDBackendClient(connectionFactory: {
             NSXPCConnection(machServiceName: "local.WindowsMacBridge.MissingFixture.\(UUID().uuidString)")

@@ -96,7 +96,9 @@ elif name == 'launchctl':
     state_path = root/'services.json'
     state = json.loads(state_path.read_text())
     label = 'helper' if 'HIDHelper' in args[-1] else 'driver'
-    if args[0] == 'print': sys.exit(0 if state[label] else 1)
+    if args[0] == 'print':
+        if fail == 'service_query': sys.exit(78)
+        sys.exit(0 if state[label] else 113)
     if args[0] == 'bootout':
         was = state[label]; state[label] = False
         state_path.write_text(json.dumps(state)); sys.exit(0 if was else 113)
@@ -136,6 +138,12 @@ elif name == 'Karabiner-VirtualHIDDevice-Manager':
     if fail == 'rollback_activation' and package_version == '7.3.0': sys.exit(46)
     (root/'extension-state').write_text(v)
 elif name == 'DriverProcessRunner':
+    if args == ['--lock-transaction']:
+        import fcntl
+        if fail == 'lock_busy': sys.exit(75)
+        assert os.path.samestat(os.fstat(9), (root/'transaction.lock').stat())
+        fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        sys.exit(0)
     result = subprocess.run(args[:2],capture_output=True,text=True)
     pathlib.Path(args[2]).write_text(result.stdout+result.stderr)
     sys.exit(result.returncode)
@@ -328,6 +336,7 @@ class InstallBackendTests(unittest.TestCase):
         # Authentication is only removed from this test copy; every privileged command is a stub.
         text = text.replace('"$EUID" -eq 0', '1 -eq 1')
         text = text.replace("'/Library/Application Support/WindowsMacBridge'", repr(str(helper_root)))
+        text = text.replace('/bin/sync', '/usr/bin/true')  # never sync the host's filesystems for a fixture
         text = text.replace("'/Applications/WindowsMacBridge.app'", repr(str(app)))
         text = text.replace("'/Library/Application Support/org.pqrs/Karabiner-DriverKit-VirtualHIDDevice'", repr(str(driver_root)))
         text = text.replace("'/Applications/.Karabiner-VirtualHIDDevice-Manager.app'", repr(str(manager)))
@@ -349,6 +358,8 @@ class InstallBackendTests(unittest.TestCase):
         script = root/'InstallBackend.sh'; script.write_text(text)
         if transaction.exists():
             transaction_text = transaction.read_text()
+            transaction_text = transaction_text.replace('/private/var/run/local.WindowsMacBridge.transaction', str(root/'transaction.lock'))
+            transaction_text = transaction_text.replace('/bin/sync', '/usr/bin/true')
             # A developer Mac may have Karabiner-Elements installed; never read the real path.
             transaction_text = transaction_text.replace("'/Applications/Karabiner-Elements.app'",
                                                         repr(str(root/'Applications/Karabiner-Elements.app')))
@@ -731,6 +742,21 @@ class InstallBackendTests(unittest.TestCase):
                 self.assertFalse(stage.exists())
                 self.assert_original(app, helper, daemons)
 
+    def test_external_recovery_only_entry_restores_missing_app_and_stops(self):
+        root, app, helper, daemons, result = self.run_install(fail='kill_after_retirement')
+        self.assertEqual(result.returncode, -9)
+        self.assertFalse(app.exists())
+        env = dict(os.environ, WMB_TEST_ROOT=str(root), WMB_DRIVER_SHA=DRIVER_SHA,
+                   WMB_ROLLBACK_SHA=ROLLBACK_SHA, WMB_RECEIPT='query_error', WMB_FAIL='')
+        invocation = ['/bin/bash', str(root/'InstallBackend.sh'), str(root/'payload'), '--recover-only']
+        recovery = subprocess.run(invocation, env=env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(recovery.returncode, 0, recovery.stderr)
+        self.assert_original(app, helper, daemons)
+        self.assertFalse((helper/'.install-recovery').exists())
+        again = subprocess.run(invocation, env=env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(again.returncode, 66)
+        self.assert_original(app, helper, daemons)
+
     def test_snapshot_replacement_never_becomes_the_original_identity(self):
         root, app, helper, _, result = self.run_install(fail='snapshot_replaced')
         self.assertNotEqual(result.returncode, 0)
@@ -773,11 +799,15 @@ class InstallBackendTests(unittest.TestCase):
                              'Failed recovery must discard only the new payload scratch.')
 
     def test_running_app_and_foreign_clients_prevent_shared_mutation(self):
-        for failure in ['app_running','foreign_client']:
+        for failure in ['app_running','foreign_client','service_query','lock_busy']:
             root, app, helper, daemons, result = self.run_install(receipt='7.3.0',fail=failure)
             self.assertNotEqual(result.returncode,0)
             self.assert_original(app,helper,daemons)
             self.assertFalse((root/'driver-installed').exists())
+            commands = [json.loads(row) for row in (root/'commands.log').read_text().splitlines()]
+            mutations = [row for row in commands if row[0] == 'launchctl' and row[1] in ('bootout','bootstrap')]
+            self.assertEqual(mutations, [])
+            self.assertFalse((helper/'.install-recovery').exists())
 
     def test_unavailable_boot_identity_does_not_write_a_broken_recovery_journal(self):
         root, app, helper, daemons, result = self.run_install(fail='boot_identity')

@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 umask 077
-[[ "$EUID" -eq 0 && "$#" -eq 1 ]] || { echo 'Needs administrator installation context.' >&2; exit 77; }
+[[ "$EUID" -eq 0 && ( "$#" -eq 1 || ( "$#" -eq 2 && "$2" == --recover-only ) ) ]] || { echo 'Needs administrator installation context.' >&2; exit 77; }
 bridge_source="$1"
 bridge_root='/Library/Application Support/WindowsMacBridge'
 bridge_daemon='/Library/LaunchDaemons/local.WindowsMacBridge.HIDHelper.plist'
@@ -23,7 +23,6 @@ bridge_root_existed=0
 bridge_preserve_stage=0
 bridge_journal_tmp=''
 bridge_driver_changed=0
-[[ ! -d "$bridge_root" ]] || bridge_root_existed=1
 bridge_identity() { /usr/bin/stat -f '%d:%i' "$1" 2>/dev/null; }
 # Exact-path, no-clobber, no-follow publish (renamex_np RENAME_EXCL) by the
 # verified payload App: never moves into a directory or through a symlink that
@@ -142,41 +141,78 @@ bridge_restore_application() {
             echo 'The App path was occupied while restoring; recovery stays pending.' >&2; return 1; }
     fi
 }
+# Record intent durably before each operation. When replaying old journals,
+# only stop a shared daemon if a replacement could already have been started.
+bridge_mark_step() {
+    : > "$bridge_stage/steps-v1/$1" || return 1
+    /bin/sync
+}
+bridge_reached() {
+    if [[ -d "$bridge_stage/steps-v1" ]]; then
+        [[ -f "$bridge_stage/steps-v1/$1" ]]
+        return
+    fi
+    case "$1" in
+        start-shared|shared-plist) [[ "$bridge_driver_changed" == 1 || "$bridge_driver_running" == 0 ]] ;;
+        stop-shared) [[ "$bridge_driver_kind" != reuse ]] ;;
+        *) return 0 ;;
+    esac
+}
+bridge_restore_plist() {
+    local destination="$1" name
+    name="$(/usr/bin/basename "$destination")" || return 1
+    /bin/rm -f "$destination" || return 1
+    if [[ -f "$bridge_stage/previous/$name" ]]; then
+        /bin/cp -p "$bridge_stage/previous/$name" "$destination" || return 1
+    fi
+}
+bridge_stop_if_started() {
+    local current
+    current="$(bridge_service_state "$1")" || return 1
+    if [[ "$current" == 1 ]]; then
+        /bin/launchctl bootout system "$2" || return 1
+        [[ "$(bridge_service_state "$1")" == 0 ]] || return 1
+    fi
+}
+bridge_restart_if_stopped() {
+    local current
+    current="$(bridge_service_state "$1")" || return 1
+    if [[ "$current" == 0 ]]; then /bin/launchctl bootstrap system "$2" || return 1; fi
+}
 bridge_rollback() {
     local bridge_failed=0 bridge_name bridge_destination
-    /bin/launchctl bootout system "$bridge_daemon" 2>/dev/null || true
-    # A compatible shared daemon can serve other clients even though we own its
-    # launchd label. Keep it running through App/runtime updates and their rollback.
-    if [[ "$bridge_driver_kind" != reuse || "$bridge_driver_running" == 0 ]]; then
-        /bin/launchctl bootout system "$bridge_driver_daemon" 2>/dev/null || true
+    if bridge_reached start-helper; then
+        bridge_stop_if_started local.WindowsMacBridge.HIDHelper "$bridge_daemon" || return 1
+    fi
+    if bridge_reached start-shared; then
+        bridge_driver_check_foreign_clients || return 1
+        bridge_stop_if_started local.WindowsMacBridge.VirtualHIDService "$bridge_driver_daemon" || return 1
     fi
     if [[ "$bridge_app_changed" == 1 ]]; then
         bridge_restore_application || bridge_failed=1
     fi
-    for bridge_name in BridgeHIDHelper.app Licenses controller.plist; do
-        bridge_destination="$bridge_root/$bridge_name"
-        /bin/rm -rf "$bridge_destination" || bridge_failed=1
-        if [[ -e "$bridge_stage/previous/$bridge_name" ]]; then
-            /usr/bin/ditto "$bridge_stage/previous/$bridge_name" "$bridge_destination" || bridge_failed=1
+    if bridge_reached runtime; then
+        for bridge_name in BridgeHIDHelper.app Licenses controller.plist; do
+            bridge_destination="$bridge_root/$bridge_name"
+            /bin/rm -rf "$bridge_destination" || bridge_failed=1
+            if [[ -e "$bridge_stage/previous/$bridge_name" ]]; then
+                /usr/bin/ditto "$bridge_stage/previous/$bridge_name" "$bridge_destination" || bridge_failed=1
+            fi
+        done
+        /bin/rm -rf "$bridge_root/WindowsMacBridge.app" || bridge_failed=1
+        if [[ -d "$bridge_stage/previous/RuntimeApplication.app" ]]; then
+            /usr/bin/ditto "$bridge_stage/previous/RuntimeApplication.app" "$bridge_root/WindowsMacBridge.app" || bridge_failed=1
         fi
-    done
-    /bin/rm -rf "$bridge_root/WindowsMacBridge.app" || bridge_failed=1
-    if [[ -d "$bridge_stage/previous/RuntimeApplication.app" ]]; then
-        /usr/bin/ditto "$bridge_stage/previous/RuntimeApplication.app" "$bridge_root/WindowsMacBridge.app" || bridge_failed=1
+        bridge_restore_plist "$bridge_daemon" || bridge_failed=1
     fi
-    for bridge_destination in "$bridge_daemon" "$bridge_driver_daemon"; do
-        /bin/rm -f "$bridge_destination" || bridge_failed=1
-        bridge_name="$(/usr/bin/basename "$bridge_destination")"
-        if [[ -f "$bridge_stage/previous/$bridge_name" ]]; then
-            /bin/cp -p "$bridge_stage/previous/$bridge_name" "$bridge_destination" || bridge_failed=1
-        fi
-    done
+    if bridge_reached shared-plist; then bridge_restore_plist "$bridge_driver_daemon" || bridge_failed=1; fi
     if [[ "$bridge_driver_changed" == 1 ]]; then bridge_driver_rollback || bridge_failed=1; fi
-    # An incomplete Driver recovery must not restart either service against it.
     if [[ "$bridge_failed" == 0 ]]; then
-        if [[ "$bridge_helper_running" == 1 ]]; then /bin/launchctl bootstrap system "$bridge_daemon" || bridge_failed=1; fi
-        if [[ "$bridge_driver_running" == 1 ]] && ! /bin/launchctl print system/local.WindowsMacBridge.VirtualHIDService >/dev/null 2>&1; then
-            /bin/launchctl bootstrap system "$bridge_driver_daemon" || bridge_failed=1
+        if [[ "$bridge_driver_running" == 1 ]] && bridge_reached stop-shared; then
+            bridge_restart_if_stopped local.WindowsMacBridge.VirtualHIDService "$bridge_driver_daemon" || return 1
+        fi
+        if [[ "$bridge_helper_running" == 1 ]] && bridge_reached stop-helper; then
+            bridge_restart_if_stopped local.WindowsMacBridge.HIDHelper "$bridge_daemon" || return 1
         fi
     fi
     if [[ "$bridge_root_existed" == 0 ]]; then /bin/rmdir "$bridge_root" 2>/dev/null || true; fi
@@ -321,8 +357,14 @@ bridge_payload="$bridge_stage/payload"
 cd "$bridge_payload"
 /usr/bin/shasum -a 256 -c PAYLOAD-SHA256SUMS >/dev/null
 # Functions must be loaded before interrupted-transaction recovery can use them.
-source "$bridge_payload/DriverTransaction.sh"
 /usr/bin/codesign --verify --strict WindowsMacBridge.app
+source "$bridge_payload/DriverTransaction.sh"
+bridge_lock_transaction "$bridge_payload"
+[[ ! -d "$bridge_root" ]] || bridge_root_existed=1
+if [[ -e "$bridge_root/.remove-recovery" || -L "$bridge_root/.remove-recovery" ]]; then
+    echo 'WMB_MANUAL_RECOVERY_REQUIRED: incomplete removal. Recover removal before installing.' >&2
+    exit 1
+fi
 source "$bridge_payload/AppProcess.sh"
 if bridge_gui_running; then
     echo 'Quit WindowsMacBridge before replacing its App or keyboard driver.' >&2; exit 1
@@ -370,6 +412,14 @@ bridge_verify_shared_driver() {
 bridge_boot_session="$(/usr/sbin/sysctl -n kern.bootsessionuuid)" && [[ "$bridge_boot_session" =~ ^[[:xdigit:]-]{36}$ ]] || {
     echo 'Could not verify the current boot session; nothing was changed.' >&2; exit 1;
 }
+if [[ "${2:-}" == --recover-only ]]; then
+    [[ -f "$bridge_recovery" && ! -L "$bridge_recovery" ]] || {
+        echo 'No trusted interrupted install to recover. No new installation was attempted.' >&2
+        exit 66
+    }
+    bridge_recover_interrupted
+    exit 0
+fi
 bridge_recover_interrupted
 # Recovery must precede this check: a failed old copy may have no Info.plist.
 if [[ -e "$bridge_app" ]]; then
@@ -423,8 +473,8 @@ for bridge_destination in "$bridge_daemon" "$bridge_driver_daemon"; do
         /bin/cp -p "$bridge_destination" "$bridge_stage/previous/$(/usr/bin/basename "$bridge_destination")"
     fi
 done
-if /bin/launchctl print system/local.WindowsMacBridge.HIDHelper >/dev/null 2>&1; then bridge_helper_running=1; fi
-if /bin/launchctl print system/local.WindowsMacBridge.VirtualHIDService >/dev/null 2>&1; then bridge_driver_running=1; fi
+bridge_helper_running="$(bridge_service_state local.WindowsMacBridge.HIDHelper)"
+bridge_driver_running="$(bridge_service_state local.WindowsMacBridge.VirtualHIDService)"
 if [[ -d "$bridge_app" ]]; then
     # Attribute-free and verified before anything is switched, so rollback can
     # always publish it (a Finder tag on the installed App fails --strict).
@@ -437,6 +487,9 @@ if [[ -d "$bridge_app" ]]; then
     bridge_app_saved=1
 fi
 bridge_driver_prepare
+# Refusal before the journal must not invoke any service rollback.
+bridge_driver_check_foreign_clients
+/bin/mkdir "$bridge_stage/steps-v1"
 /bin/mkdir -p "$bridge_root"
 /usr/sbin/chown root:wheel "$bridge_root"
 /bin/chmod 755 "$bridge_root"
@@ -452,9 +505,15 @@ bridge_switched=1
 /bin/rm -f "$bridge_journal_tmp"
 bridge_journal_tmp=''
 /bin/sync
-if [[ "$bridge_helper_running" == 1 ]]; then /bin/launchctl bootout system "$bridge_daemon"; fi
+if [[ "$bridge_helper_running" == 1 ]]; then
+    bridge_mark_step stop-helper
+    /bin/launchctl bootout system "$bridge_daemon"
+fi
 bridge_driver_check_foreign_clients
-if [[ "$bridge_driver_running" == 1 && "$bridge_driver_kind" != reuse ]]; then /bin/launchctl bootout system "$bridge_driver_daemon"; fi
+if [[ "$bridge_driver_running" == 1 && "$bridge_driver_kind" != reuse ]]; then
+    bridge_mark_step stop-shared
+    /bin/launchctl bootout system "$bridge_driver_daemon"
+fi
 bridge_driver_switch
 /bin/mkdir -p "$bridge_root"
 /usr/sbin/chown root:wheel "$bridge_root"
@@ -472,6 +531,7 @@ bridge_app_changed=1
 bridge_identity "$bridge_stage/next/WindowsMacBridge.app" > "$bridge_stage/published.identity"
 bridge_publish_exclusive "$bridge_stage/next/WindowsMacBridge.app" "$bridge_app" || {
     echo 'Install destination is occupied; not publishing.' >&2; exit 1; }
+bridge_mark_step runtime
 for bridge_name in WindowsMacBridge.app BridgeHIDHelper.app; do
     if [[ -e "$bridge_root/$bridge_name" ]]; then
         /bin/mv "$bridge_root/$bridge_name" "$bridge_stage/retired-$bridge_name"
@@ -486,14 +546,25 @@ done
 /bin/mv "$bridge_stage/next/controller.plist" "$bridge_root/controller.plist"
 /usr/sbin/chown root:wheel "$bridge_root/controller.plist"
 /bin/chmod 644 "$bridge_root/controller.plist"
+bridge_mark_step start-helper
 /bin/launchctl bootstrap system "$bridge_daemon"
 if [[ "$bridge_driver_kind" == reuse && "$bridge_driver_running" == 1 ]]; then
-    if ! /bin/launchctl print system/local.WindowsMacBridge.VirtualHIDService >/dev/null 2>&1; then
+    bridge_driver_current="$(bridge_service_state local.WindowsMacBridge.VirtualHIDService)"
+    if [[ "$bridge_driver_current" == 0 ]]; then
         /bin/launchctl bootstrap system "$bridge_driver_daemon"
     fi
-elif [[ "$bridge_driver_running" == 1 ]] || ! /usr/bin/pgrep -x Karabiner-VirtualHIDDevice-Daemon >/dev/null; then
-    /usr/bin/install -o root -g wheel -m 644 local.WindowsMacBridge.VirtualHIDService.plist "$bridge_driver_daemon"
-    /bin/launchctl bootstrap system "$bridge_driver_daemon"
+else
+    bridge_enable_shared="$bridge_driver_running"
+    if [[ "$bridge_enable_shared" == 0 ]]; then
+        if /usr/bin/pgrep -x Karabiner-VirtualHIDDevice-Daemon >/dev/null; then :
+        else bridge_query=$?; [[ "$bridge_query" == 1 ]] || exit 1; bridge_enable_shared=1; fi
+    fi
+    if [[ "$bridge_enable_shared" == 1 ]]; then
+        bridge_mark_step shared-plist
+        /usr/bin/install -o root -g wheel -m 644 local.WindowsMacBridge.VirtualHIDService.plist "$bridge_driver_daemon"
+        bridge_mark_step start-shared
+        /bin/launchctl bootstrap system "$bridge_driver_daemon"
+    fi
 fi
 if [[ "$bridge_app_saved" == 1 ]]; then
     bridge_backup="$(/usr/bin/mktemp -d "$bridge_root/PreviousApplication.XXXXXX")"

@@ -71,6 +71,19 @@ import Foundation
         return true
     }
 
+    /// Called only during graceful termination. Keep delivering XPC callbacks
+    /// while the client waits for its existing (at most 3 second) stop deadline.
+    public func waitForTermination(timeout: Duration = .milliseconds(3250),
+                                   inputDrained: () -> Bool) async -> Bool {
+        let deadline = ContinuousClock.now.advanced(by: timeout)
+        while !Task.isCancelled, !releaseUnconfirmed, active == nil {
+            if !releasePending && inputDrained() { return true }
+            guard ContinuousClock.now < deadline else { return false }
+            do { try await Task.sleep(for: .milliseconds(20)) } catch { return false }
+        }
+        return false
+    }
+
     /// App termination: request every stop; process exit invalidates the rest.
     public func stopAll() {
         for client in retiring { client.onOwnershipChange = nil; client.stop() }

@@ -8,26 +8,56 @@ public struct RemoteSourceRouter: Sendable {
         var fresh = true
         var appSwitchHeld = false
         var appSwitchKey: UInt16 = 55
+        var issuedFinderCut = false
         var lastEventAt: Double = 0
+        var idleDeadline: Double { lastEventAt + 60 }
+        var hasHeldInput: Bool {
+            processor.activePressCount > 0 || !processor.modifiers.aggregate.isEmpty || appSwitchHeld
+        }
+        mutating func revokeWork() {
+            frame.invalidate()
+            frame = SourceWorkGate()
+            issuedFinderCut = false
+        }
     }
     private var slots = [Stream?](repeating: nil, count: 16)
     private var snapshot = InputRoutingSnapshot()
     private var configuration = SourceTranslationConfiguration()
     public private(set) var processedCount: UInt64 = 0, translatedCount: UInt64 = 0
     public init() {}
+    /// Only sampled for opt-in diagnostics. Never substitute the host keyboard.
+    public func diagnosticState(for evidence: InputOriginEvidence) -> (waiting: Bool, synchronized: Bool)? {
+        guard let i = slots.firstIndex(where: { $0?.producer.processID == evidence.processID &&
+            $0?.stateID == evidence.stateID && $0?.producer.work.isCurrent == true }),
+              let stream = slots[i] else { return nil }
+        return (stream.processor.isAwaitingNeutral, stream.processor.modifiers.synchronized)
+    }
     public var nextExpiry: Double? {
         var deadline: Double?
         for slot in slots {
-            guard let stream = slot, stream.processor.activePressCount > 0 || !stream.processor.modifiers.aggregate.isEmpty || stream.appSwitchHeld else { continue }
-            let candidate = stream.lastEventAt + 60
+            guard let stream = slot, stream.hasHeldInput else { continue }
+            let candidate = stream.idleDeadline
             deadline = min(deadline ?? candidate, candidate)
         }
         return deadline
     }
-    public func hasNativeAppSwitchSession(_ evidence: InputOriginEvidence) -> Bool {
+    /// Mixed pointer flags may include keys held on another keyboard. Only
+    /// consume the synchronized state of this exact, still-live keyboard stream.
+    public func pointerModifiers(for evidence: InputOriginEvidence, now: Double) -> Modifiers? {
+        guard !evidence.ownEvent, let index = slots.firstIndex(where: {
+            $0?.producer.processID == evidence.processID && $0?.stateID == evidence.stateID
+        }), let stream = slots[index], stream.producer.kind == .remote,
+              stream.producer.work.isCurrentWithoutWaiting, stream.frame.isCurrentWithoutWaiting,
+              now >= stream.lastEventAt, now < stream.idleDeadline,
+              !stream.processor.isAwaitingNeutral, stream.processor.modifiers.synchronized else { return nil }
+        return stream.processor.modifiers.aggregate
+    }
+    public func hasNativeAppSwitchSession(_ evidence: InputOriginEvidence, now: Double) -> Bool {
         configuration.enabled && slots.contains {
-            $0?.producer.processID == evidence.processID && $0?.stateID == evidence.stateID &&
-            $0?.appSwitchHeld == true && $0?.producer.work.isCurrent == true && $0?.frame.isCurrent == true
+            guard let stream = $0 else { return false }
+            return stream.producer.processID == evidence.processID && stream.stateID == evidence.stateID &&
+                stream.appSwitchHeld && stream.producer.work.isCurrent && stream.frame.isCurrent &&
+                now >= stream.lastEventAt && now < stream.idleDeadline
         }
     }
     public mutating func update(_ snapshot: InputRoutingSnapshot, configuration: SourceTranslationConfiguration,
@@ -44,19 +74,30 @@ public struct RemoteSourceRouter: Sendable {
             guard var stream = slots[i] else { continue }
             let replacement = snapshot.producers.first { $0.processID == stream.producer.processID }
             if replacement != stream.producer || self.configuration != configuration {
+                let neutralPreferenceChange = self.configuration == configuration && configuration.enabled &&
+                    replacement?.identity == stream.producer.identity &&
+                    replacement?.independentFlags == stream.producer.independentFlags &&
+                    replacement?.confidence == stream.producer.confidence &&
+                    (replacement?.semantics != stream.producer.semantics ||
+                     replacement?.transport != stream.producer.transport ||
+                     replacement?.work !== stream.producer.work) &&
+                    !stream.appSwitchHeld && !stream.processor.isAwaitingNeutral &&
+                    stream.processor.modifiers.synchronized && stream.processor.modifiers.aggregate.isEmpty &&
+                    stream.processor.activePressCount == 0
                 stream.processor.drainTranslatedReleases(release)
                 if stream.appSwitchHeld { release(stream.appSwitchKey, [], self.configuration.context.processID); stream.appSwitchHeld = false }
                 // Keep the same producer's physical edges, but cancel every old
                 // action token and retain drained presses as suppressed tombstones.
                 let preserve = continuous && replacement == stream.producer
                 if !preserve { stream.processor.invalidate() }
-                stream.frame.invalidate(); stream.frame = SourceWorkGate()
+                stream.revokeWork()
                 // A changed source session also invalidates detached AX/screenshot work immediately.
-                if replacement != stream.producer { stream.producer.work.invalidate() }
+                if replacement?.work !== stream.producer.work { stream.producer.work.invalidate() }
                 guard let replacement, replacement.session == stream.producer.session,
                       replacement.kind == stream.producer.kind else { slots[i] = nil; continue }
                 stream.producer = replacement
                 configure(&stream.processor, producer: replacement, config: configuration, preservingModifiers: preserve)
+                if neutralPreferenceChange { stream.processor.reconcileNeutralHardware() }
                 slots[i] = stream
             }
         }
@@ -66,7 +107,7 @@ public struct RemoteSourceRouter: Sendable {
         for i in slots.indices where slots[i] != nil {
             slots[i]!.processor.drainTranslatedReleases(release)
             if slots[i]!.appSwitchHeld { release(slots[i]!.appSwitchKey, [], configuration.context.processID); slots[i]!.appSwitchHeld = false }
-            slots[i]!.processor.invalidate(); slots[i]!.frame.invalidate(); slots[i]!.frame = SourceWorkGate()
+            slots[i]!.processor.invalidate(); slots[i]!.revokeWork()
         }
     }
     private func configure(_ processor: inout KeyboardEventProcessor, producer: RemoteProducer, config: SourceTranslationConfiguration,
@@ -89,17 +130,26 @@ public struct RemoteSourceRouter: Sendable {
     /// Reuses lifecycle observation; no extra polling timer or global physical-key reset.
     public mutating func expire(at now: Double, release: (UInt16, Modifiers, Int32) -> Void) {
         for i in slots.indices where slots[i] != nil {
-            guard now >= slots[i]!.lastEventAt, now - slots[i]!.lastEventAt >= 60,
-                  slots[i]!.processor.activePressCount > 0 || !slots[i]!.processor.modifiers.aggregate.isEmpty || slots[i]!.appSwitchHeld else { continue }
-            slots[i]!.processor.drainTranslatedReleases(release)
-            if slots[i]!.appSwitchHeld { release(slots[i]!.appSwitchKey, [], configuration.context.processID); slots[i]!.appSwitchHeld = false }
-            slots[i]!.processor.expireRemoteSource()
-            slots[i]!.frame.invalidate(); slots[i]!.frame = SourceWorkGate()
-            slots[i]!.fresh = true
-            slots[i]!.lastEventAt = now
+            guard now >= slots[i]!.idleDeadline, slots[i]!.hasHeldInput else { continue }
+            expireHeldInput(at: i, now: now, release: release)
         }
     }
-    public mutating func process(_ original: KeyboardEvent, evidence: InputOriginEvidence, now: Double = 0) -> RoutedInputDecision {
+    private mutating func expireHeldInput(at index: Int, now: Double,
+        release: (UInt16, Modifiers, Int32) -> Void) {
+        slots[index]!.processor.drainTranslatedReleases(release)
+        if slots[index]!.appSwitchHeld {
+            release(slots[index]!.appSwitchKey, [], configuration.context.processID)
+            slots[index]!.appSwitchHeld = false
+        }
+        let independent = configuration.enabled && slots[index]!.producer.hasVerifiedGoogleFlags
+        slots[index]!.processor.expireRemoteSource(acceptsIndependentFlags: independent)
+        slots[index]!.revokeWork()
+        slots[index]!.fresh = !independent
+        slots[index]!.lastEventAt = now
+    }
+    public mutating func process(_ original: KeyboardEvent, evidence: InputOriginEvidence, now: Double = 0,
+        retire: (UInt16, Modifiers, Int32) -> Void = { _,_,_ in }) -> RoutedInputDecision {
+        guard original.keyCode != KeyboardEventProcessor.powerKey else { return .init() }
         let producerIndex: Int
         switch snapshot.classify(evidence, physicalBackend: .deviceHID) {
         case .remote(let index): producerIndex = index
@@ -128,13 +178,31 @@ public struct RemoteSourceRouter: Sendable {
             slots[index]?.frame.invalidate()
             var stream = Stream(producer: producer, stateID: evidence.stateID)
             configure(&stream.processor, producer: producer, config: configuration)
-            if universalControl {
-                // UC reports its own flags and does not borrow physical keyboard
-                // modifier history, even when its first event arrives mid-chord.
+            if universalControl || producer.hasVerifiedGoogleFlags {
+                // These new streams carry their own flags. The first Ctrl
+                // edge may have passed while the producer was being resolved.
+                // Never reset a live press or a policy transition this way.
                 stream.processor.reconcileNeutralHardware()
                 stream.fresh = false
             }
             slots[index] = stream
+        } else if now >= slots[index]!.idleDeadline {
+            // Input can win the run-loop race with the expiry timer. Retire
+            // the old pair before a repeat can extend the previous lease.
+            if slots[index]!.hasHeldInput {
+                expireHeldInput(at: index, now: now, release: retire)
+            } else if slots[index]!.issuedFinderCut && original.finderMovePending {
+                // A balanced X has no held key and therefore no expiry timer.
+                // The same host PID/state does not prove user continuity after
+                // an idle gap. Revoke this stream before even a modifier edge
+                // can renew it. Do not discard the new chord or other streams.
+                slots[index]!.revokeWork()
+            }
+        }
+        if slots[index]!.processor.isStaleOwnedEdge(original) {
+            // A retransmission is not fresh activity. It cannot extend a
+            // shortcut, flip source-local flags or release the switcher.
+            return .init(.suppress, validity: .init(producer: producer, frame: slots[index]!.frame))
         }
         var event = original
         let independentFlags = producer.independentFlags || universalControl
@@ -174,7 +242,13 @@ public struct RemoteSourceRouter: Sendable {
            event.modifierDown == true, event.modifiers.subtracting(.fn) == side.group {
             slots[index]!.processor.reconcileNeutralHardware(); slots[index]!.fresh = false
         }
-        var decision = universalControl ? slots[index]!.processor.processIndependentSource(event) : slots[index]!.processor.process(event)
+        var decision = universalControl ? slots[index]!.processor.processIndependentSource(event, retire: retire) :
+            slots[index]!.processor.process(event, retire: retire)
+        if case .action(.finder(.cut), _) = decision, !universalControl {
+            slots[index]!.issuedFinderCut = true
+        } else if !original.finderMovePending {
+            slots[index]!.issuedFinderCut = false
+        }
         processedCount &+= 1
         if event.phase == .down && !event.isRepeat {
             if case .rewrite = decision { translatedCount &+= 1 }
@@ -229,8 +303,7 @@ public struct RemoteSourceRouter: Sendable {
             guard let stream = slots[i] else { return i }
             // Live presses and policy-transition tombstones hold a stream until
             // release. Once it expires, the stream can be reused.
-            guard stream.processor.activePressCount == 0, stream.processor.modifiers.aggregate.isEmpty,
-                  !stream.appSwitchHeld else { continue }
+            guard !stream.hasHeldInput else { continue }
             if oldest == nil || stream.lastEventAt < slots[oldest!]!.lastEventAt { oldest = i }
         }
         return oldest
