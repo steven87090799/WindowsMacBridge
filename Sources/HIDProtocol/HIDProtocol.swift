@@ -120,6 +120,7 @@ public enum HIDActionCodec {
     public static func encode(_ action: ShortcutAction) -> String {
         switch action {
         case .textNavigation(let value): "textNavigation." + value.rawValue
+        // Stable wire ID for older peers. This action only copies. Ctrl+Shift+C sends interrupt.
         case .terminalCopyOrInterrupt: "terminal.copyOrInterrupt"
         case .finder(let value): "finder." + value.rawValue
         case .system(let value): "system." + value.rawValue

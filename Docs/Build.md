@@ -8,6 +8,8 @@
 - 準備 Git、Python 3，以及含 macOS SDK 的 Xcode 或相容的 Command Line Tools。現行 CI 使用 Xcode 26.3 及 Xcode 27，Swift 的實際修訂版請查看該次工作記錄的 `swift --version`。請依 [Apple 的工具鏈需求](https://developer.apple.com/xcode/system-requirements/) 選擇可在建置機上安裝的版本。
 - 第一次建置需連線下載固定版本的 Karabiner VirtualHID SDK。封裝完整安裝包時，還會下載固定版本的官方 Driver 回滾套件。腳本會驗證 SHA-256，建置時無需安裝 Driver 或授予輸入權限。
 
+準備 SDK 時，腳本會在 `Tools/HIDBackend` 留下不納入 Git 的 `.SDK.wmb-link` 與 `.SDKOverride.wmb-link`，供同一份工作區切換 HOME 時核對連結。舊版工作區若仍指向另一個存在的 HOME 且沒有紀錄，請先在原 HOME 準備一次 SDK，或改用全新工作區。若出現 `points elsewhere`，請先核對兩個連結，保留不明來源的目標檔案。
+
 如果有多套 Xcode，可在目前終端分頁用 `export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer` 指定已安裝的版本。以下指令可確認目前使用的工具和 SDK。
 
 ```sh

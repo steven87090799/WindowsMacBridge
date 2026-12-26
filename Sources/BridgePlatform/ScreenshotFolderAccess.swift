@@ -1,6 +1,7 @@
 import Foundation
 import Darwin
 
+@available(*, deprecated, message: "Live captures use private staging and do not scan the screenshot folder.")
 public enum ScreenshotFolderAccess {
     public static func currentDirectory(fileManager: FileManager = .default) -> URL {
         let location = UserDefaults(suiteName: "com.apple.screencapture")?.string(forKey: "location")

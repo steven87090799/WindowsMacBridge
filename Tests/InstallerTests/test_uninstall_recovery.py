@@ -5,6 +5,7 @@ from pathlib import Path
 import plistlib
 import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -70,6 +71,7 @@ else:
 '''
 
 
+@unittest.skipUnless(sys.platform == 'darwin', 'Requires macOS PlistBuddy and BSD stat')
 class UninstallRecoveryTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory(prefix="wmb-uninstall-")

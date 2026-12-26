@@ -1,8 +1,8 @@
 import Foundation
 import BridgeCore
 
-/// Event-driven settings handshake for a sandboxed Finder Sync extension.
-/// No shared container, timer, file access or permission request is needed.
+/// Historical handshake. The extension does not request this state.
+@available(*, deprecated, message: "Finder actions are owned by the receiving App.")
 @MainActor public final class FinderModePublisher {
     private let center: DistributedNotificationCenter
     private let channel: FinderModeChannel

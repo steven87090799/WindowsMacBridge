@@ -1,5 +1,7 @@
 # WindowsMacBridge build 49 主分支全專案審查報告
 
+> 歷史紀錄。WMB-36 已於 [5ec5757](https://github.com/steven87090799/WindowsMacBridge/commit/5ec5757227c59fca8e7bf34ae3d485340ab2d881) 將截圖監聽移到 `WindowsMacBridge.ScreenshotKeys` 專用執行緒。延遲仍需實測。
+
 > 文中標示的本機檔案屬於當時的驗證紀錄，未隨 GitHub 倉庫提供。
 
 > **後續修復：** 使用者隨後指示「那先修復」。修復內容與驗證見 [RepairReport-2026-10-15](RepairReport-2026-10-15.md)。本文件及逐檔 SHA 清單保留 `949fc1f4` **修復前**的審查證據；下文「仍存在／未修改」均指該次審查時點。

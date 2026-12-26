@@ -226,8 +226,8 @@ if args[:1] == ['--publish-exclusive']:
 sys.exit(64)
 '''
 
+@unittest.skipUnless(sys.platform == 'darwin', 'Requires native macOS installer and plist tools')
 class InstallBackendTests(unittest.TestCase):
-    @unittest.skipUnless(sys.platform == 'darwin', 'Native macOS requirement parser')
     def test_shared_driver_requirements_compile_with_native_parser(self):
         lines = [shlex.split(row) for row in (ROOT/'Resources/Installer/InstallBackend.sh').read_text().splitlines()
                  if '/usr/bin/codesign --verify --strict -R ' in row]

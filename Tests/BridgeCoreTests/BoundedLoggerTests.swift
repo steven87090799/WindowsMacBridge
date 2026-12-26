@@ -55,12 +55,16 @@ struct DeferredSignalMailboxTests {
 struct BoundedActionInboxTests {
     @Test func stalledActorCannotAccumulateTasksOrUnboundedIPCActions() {
         let inbox = BoundedActionInbox()
-        var schedules = 0
-        for _ in 0..<100000 { if inbox.offer(.init(action: .finder(.copy), processID: 1, generation: 1)) { schedules += 1 } }
+        let entry = BoundedActionInbox.Entry(action: .finder(.copy), processID: 1, generation: 1)
+        #expect(inbox.enqueue(entry) == .scheduleDrain)
+        for _ in 1..<16 { #expect(inbox.enqueue(entry) == .queued) }
+        var dropped = 0
+        for _ in 16..<100000 where inbox.enqueue(entry) == .dropped { dropped += 1 }
+        #expect(dropped == 100000 - 16)
         var count = 0
         while inbox.pop() != nil { count += 1 }
-        #expect(schedules == 1 && count == 16)
-        #expect(inbox.offer(.init(action: .finder(.copy), processID: 1, generation: 2)))
+        #expect(count == 16)
+        #expect(inbox.enqueue(.init(action: .finder(.copy), processID: 1, generation: 2)) == .scheduleDrain)
         #expect(inbox.pop()?.generation == 2 && inbox.pop() == nil)
     }
 }

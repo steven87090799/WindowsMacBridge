@@ -72,6 +72,8 @@ public struct BridgeSettings: Codable, Equatable, Sendable {
         // Stored preferences, including explicit pass-through overrides, always win.
         keyboardScope = try values.decodeIfPresent(KeyboardScope.self, forKey: .keyboardScope) ?? .allKeyboards
         finderEnabled = try values.decodeIfPresent(Bool.self, forKey: .finderEnabled) ?? true
+        // Migration is intentionally conservative. A missing IME, permanent-delete
+        // or Alt+F4 key must not opt an existing user into a new shortcut.
         allowIMEShortcuts = try values.decodeIfPresent(Bool.self, forKey: .allowIMEShortcuts) ?? false
         inputBackend = try values.decodeIfPresent(InputBackend.self, forKey: .inputBackend) ?? .eventTap
         // Old backend preferences never implicitly consent to privileged mode.

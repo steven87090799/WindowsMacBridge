@@ -1,8 +1,25 @@
 # WindowsMacBridge 候選版實機驗收清單
 
-兩台 Mac 請使用同一份候選 ZIP，並各自記錄 Git Commit、原始碼狀態與編譯時間。這三項可從進階設定的「詳細診斷」→「版本與編譯資訊」取得，也可在 App 的主執行檔加上 `--self-check` 查詢。公開預覽版的 SHA-256 以該版發行附件為準。[1.0.4 預覽版](https://github.com/steven87090799/WindowsMacBridge/releases/tag/v1.0.4-preview.1)
+兩台 Mac 請使用同一份候選 ZIP，並各自記錄 Git Commit、原始碼狀態與編譯時間。這三項可從進階設定的「詳細診斷」→「版本與編譯資訊」取得，也可在 App 的主執行檔加上 `--self-check` 查詢。同一個 build 號可能對應不同提交，請對照實際下載檔名與 SHA-256。每次產生新候選包都要另外記錄指紋。
 
-## 2026-12-05 本機候選包
+## 1.0.4-preview.2（build 72）與 CI 開發包
+
+[預覽版原始碼](https://github.com/steven87090799/WindowsMacBridge/releases/tag/v1.0.4-preview.2) 指向 `59eeb8a52427326443aeb6cc29e96706ccbfdef8`。[CI #138 的開發包](https://github.com/steven87090799/WindowsMacBridge/actions/runs/50964705802/artifacts/17518179858) 由 `87d2683e3f7d86c8e5d20e9f473503502a730b86` 編譯，兩者 Git tree 均為 `6da219803e9db4585114a1a68f8a9c05522b993a`。開發包為 arm64、ad hoc 簽章，編譯時間 `2026-12-22T06:47:08Z`。下列指紋只適用於這批 CI 檔案，不能用於 GitHub 原始碼壓縮檔或後續 build。
+
+| CI 檔案 | SHA-256 |
+| --- | --- |
+| Actions 下載的外層 ZIP（artifact 17518179858） | `10dc78180e1ea56ae1df656465406ff5928374c04f7d50f9f2e3227776b66499` |
+| `WindowsMacBridge-1.0.4-build.72-87d2683e3f7d-development-app-macos-arm64.zip` | `8f9be706ce850653593f04c896bc0b8800d4ff5f2a3ab40a2f422ada626a1f25` |
+| `WindowsMacBridge-1.0.4-build.72-87d2683e3f7d-development-macos-arm64.dmg` | `6b882748234adcc50eec3ab675e97374c40fd47d578822e95d758053b536df6d` |
+
+### 待實機確認
+
+- [ ] MacBook 鎖定與解鎖後實按 Fn+C／V，確認 Touch ID／電源鍵狀態不會阻止套用，仍按住修飾鍵時不切換。
+- [ ] 雙向 Chrome 遠端桌面分別記錄首次及重連後的快捷鍵、接收端動作與兩機剪貼簿同步結果。
+- [ ] 照片首次切入與忙碌時核對本次複製內容，Finder 換分頁後核對移動結果。
+- [ ] 正式簽署與公證的候選包另行記錄指紋，才進行進階 HID 接管、取消移除與復原驗收。開發包無法完成這項驗收。
+
+## 歷史參考（2026-12-05 本機候選包）
 
 | 本機候選版 | 指紋 |
 | --- | --- |

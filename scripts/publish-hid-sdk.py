@@ -7,6 +7,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 import tempfile
 
@@ -54,26 +55,83 @@ def publish(staged: Path, destination: Path) -> None:
         raise OSError(code, os.strerror(code), str(destination))
 
 
-def link_sdk(link: Path, destination: Path, legacy: Path) -> None:
+def receipt_path(link: Path) -> Path:
+    return link.with_name(f'.{link.name}.wmb-link')
+
+
+def link_receipt(link: Path) -> bytes:
+    # Bind the checkout-local record to this symlink, not to its target's
+    # contents. Replacing a link invalidates its record even after a HOME move.
+    info = link.lstat()
+    identity = f'{info.st_dev}:{info.st_ino}:{info.st_mtime_ns}:'.encode()
+    digest = hashlib.sha256(identity + os.fsencode(os.readlink(link))).hexdigest()
+    return b'wmb-link-v1 ' + digest.encode() + b'\n'
+
+
+def read_receipt(link: Path):
+    path = receipt_path(link)
     try:
-        link.symlink_to(destination)
-        return
-    except FileExistsError:
-        pass
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if stat.S_ISREG(info.st_mode) and info.st_size <= 128:
+        with path.open('rb') as stream:
+            data = stream.read(129)
+        if re.fullmatch(rb'wmb-link-v1 [0-9a-f]{64}\n', data):
+            return data
+    raise SystemExit(f'Unexpected SDK link record: {path}')
+
+
+def managed_link(link: Path, cache: Path) -> bool:
+    receipt = read_receipt(link)
     if not link.is_symlink():
-        raise SystemExit(f"Existing {link} points elsewhere")
+        return not link.exists()
     previous = Path(os.readlink(link))
-    if previous == destination:
-        return
-    generated_override = link.name == 'SDKOverride' and previous.parent == legacy.parent and re.fullmatch(
-        r'bounded-include-[0-9a-f]{64}', previous.name)
-    if previous != legacy and not generated_override:
+    if link.name == 'SDK':
+        if previous.name not in ('source', 'verified-source'):
+            return False
+    elif link.name != 'SDKOverride' or not re.fullmatch(r'bounded-include(?:-[0-9a-f]{64})?', previous.name):
+        return False
+    if previous.parent == cache:
+        return True
+    suffix = ('Library', 'Caches', 'WindowsMacBridge', 'HIDSDK', cache.name)
+    if (not re.fullmatch(r'[0-9a-f]{40}', cache.name)
+            or not all(path.is_absolute() and '..' not in path.parts and path.parts[-5:] == suffix
+                       for path in (previous.parent, cache))):
+        return False
+    if receipt is not None:
+        return receipt == link_receipt(link)
+    # Before receipts existed, a removed HOME could leave a dangling link.
+    # A missing target inside an existing HOME is not proof of ownership.
+    try:
+        previous.parents[len(suffix)].lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def link_sdk(link: Path, destination: Path) -> None:
+    if not managed_link(link, destination.parent):
         raise SystemExit(f"Existing {link} points elsewhere")
-    # Migrate only symlinks managed by this script. Readers always see a complete target.
     with tempfile.TemporaryDirectory(prefix='.sdk-link.', dir=link.parent) as directory:
-        staged_link = Path(directory)/link.name
-        staged_link.symlink_to(destination)
-        staged_link.replace(link)
+        if not link.is_symlink():
+            link.symlink_to(destination)
+        elif Path(os.readlink(link)) != destination:
+            staged_link = Path(directory)/link.name
+            staged_link.symlink_to(destination)
+            if not link.is_symlink() or not managed_link(link, destination.parent):
+                raise SystemExit(f"Existing {link} changed during publication")
+            staged_link.replace(link)
+        expected = link_receipt(link)
+        if Path(os.readlink(link)) != destination:
+            raise SystemExit(f"Existing {link} changed during publication")
+        if read_receipt(link) == expected:
+            return
+        record = Path(directory)/'record'
+        record.write_bytes(expected)
+        record.replace(receipt_path(link))
 
 
 if __name__ == '__main__':
@@ -85,5 +143,12 @@ if __name__ == '__main__':
         fcntl.flock(lock, fcntl.LOCK_EX)
         publish(stage/'source', source)
         publish(stage/'bounded-include', override)
-        link_sdk(package/'SDK', source, cache/'source')
-        link_sdk(package/'SDKOverride', override, cache/'bounded-include')
+        # The cache lock is per HOME. Serialize link updates in this checkout too.
+        with Path(__file__).open('rb') as checkout:
+            fcntl.flock(checkout, fcntl.LOCK_EX)
+            links = ((package/'SDK', source), (package/'SDKOverride', override))
+            for link, _ in links:
+                if not managed_link(link, cache):
+                    raise SystemExit(f"Existing {link} points elsewhere; inspect both SDK links before retrying")
+            for link, destination in links:
+                link_sdk(link, destination)

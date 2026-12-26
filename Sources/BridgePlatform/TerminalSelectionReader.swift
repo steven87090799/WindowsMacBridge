@@ -5,8 +5,7 @@ public enum TerminalSelectionState: Sendable, CaseIterable {
     case selected, empty, unknown
 }
 
-/// Selection metadata only, on the action worker. No text, clipboard, screen,
-/// AX tree traversal, polling, or process-wide AX timeout changes.
+@available(*, deprecated, message: "Terminal copy no longer queries selection or infers interrupt.")
 enum TerminalSelectionReader {
     static func classify(_ ranges: [CFRange]) -> TerminalSelectionState {
         guard ranges.count <= 16, ranges.allSatisfy({

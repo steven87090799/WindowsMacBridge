@@ -59,6 +59,7 @@ import IOKit.hid
     @Published private(set) var removalNotice: String?
     @Published private(set) var removalInProgress = false
     private var awaitingReleaseForRemoval = false
+    private var removalOriginalScope: KeyboardScope?
     @Published private(set) var driverApprovalLaunched = false
     private let driverActivation = DriverActivationLauncher()
     private var driverRegistered = false
@@ -833,12 +834,14 @@ import IOKit.hid
             removalNotice = "請先復原中斷的安裝，尚未移除背景元件。"
             return
         }
-        setInputBackend(.eventTap)
+        let originalScope = settings.usesHID ? settings.keyboardScope : nil
+        if settings.usesHID { setInputBackend(.eventTap) }
         guard store.errorMessage == nil, !settings.usesHID, settings.inputBackend == .eventTap else {
             removalNotice = "無法儲存一般模式設定，尚未移除。"
             return
         }
         removalInProgress = true
+        removalOriginalScope = originalScope
         awaitingReleaseForRemoval = true
         removalNotice = "正在等待背景元件確認釋放鍵盤。"
         continueRemovalIfReleased()
@@ -848,12 +851,15 @@ import IOKit.hid
         guard awaitingReleaseForRemoval else { return }
         guard running, !terminating, !settings.usesHID, hidSlot.active == nil,
               !hidSlot.releaseUnconfirmed, store.errorMessage == nil else {
+            removalOriginalScope = nil
             awaitingReleaseForRemoval = false; removalInProgress = false
             removalNotice = "無法確認鍵盤已釋放或設定已變更，尚未移除。"
             return
         }
         guard !hidSlot.releasePending, hidSlot.retiringCount == 0 else { return }
         awaitingReleaseForRemoval = false
+        let originalScope = removalOriginalScope
+        removalOriginalScope = nil
         removalNotice = "正在請求管理員確認移除。"
         do {
             try BundledBackendInstaller.uninstall { [weak self] code in
@@ -861,9 +867,16 @@ import IOKit.hid
                 removalInProgress = false
                 removalRecoveryPending = FileManager.default.fileExists(atPath: HIDService.root + "/.remove-recovery")
                 switch code {
-                case 0: removalNotice = "已移除本 App 背景元件，共用 Driver 與服務已保留。"
+                case 0: removalNotice = "已移除本 App 背景元件。共用 Driver、服務、舊版 App 備份與使用者設定均保留。"
                 case 20: removalNotice = "未找到已安裝的背景元件。"
-                case 21: removalNotice = "已取消管理員驗證，未執行移除。"
+                case 21:
+                    if let originalScope {
+                        removalNotice = restoreHIDAfterCancellation(scope: originalScope)
+                            ? "已取消移除，已還原進階 HID 模式與鍵盤範圍設定。"
+                            : "已取消移除，無法安全還原原本的 HID 設定，請檢查輸入模式與鍵盤範圍。"
+                    } else {
+                        removalNotice = "已取消管理員驗證，未執行移除。"
+                    }
                 case 22: removalNotice = "未通過安全檢查或其他安裝正在進行，未執行移除。"
                 case 23: removalNotice = "移除未完成，先前狀態已還原。請檢查後再試。"
                 case 24: removalNotice = "移除或還原不完整。請保留復原資料，再按移除嘗試還原。"
@@ -877,6 +890,24 @@ import IOKit.hid
             removalNotice = error.localizedDescription
         }
     }
+
+    private func restoreHIDAfterCancellation(scope: KeyboardScope) -> Bool {
+        guard running, !terminating, !removalRecoveryPending, !installationRecoveryPending,
+              !FileManager.default.fileExists(atPath: HIDService.root + "/.install-recovery"),
+              !hidSlot.releasePending, !hidSlot.releaseUnconfirmed, hidSlot.retiringCount == 0,
+              hidSlot.active == nil, store.errorMessage == nil, settings.isAdvancedModeEnabled,
+              settings.inputBackend == .eventTap, settings.keyboardScope == .allKeyboards else { return false }
+        store.update {
+            $0.inputBackend = .deviceHID
+            $0.keyboardScope = scope
+        }
+        settings = store.settings
+        configurationError = store.errorMessage
+        guard configurationError == nil, settings.usesHID, settings.keyboardScope == scope else { return false }
+        restartToken &+= 1
+        return true
+    }
+
     func setLoginEnabled(_ value: Bool) {
         inputSources.setLoginEnabled(value); refreshPermissions()
     }
@@ -895,6 +926,7 @@ import IOKit.hid
         presetNotice = "已套用建議預設並恢復引擎。"
     }
     func setKeyboardScope(_ value: KeyboardScope) {
+        guard !removalInProgress else { return }
         store.update { $0.keyboardScope = value }; settings = store.settings
         configurationError = store.errorMessage; publish()
     }

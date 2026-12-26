@@ -79,6 +79,27 @@ public enum ScreenshotDecision: Equatable, Sendable {
 
 /// Pairs native screenshot keys across local and Universal Control input streams.
 struct NativeScreenshotPresses {
+    // A Universal Control sender can disappear without an up. Keep its bounded
+    // ownership and redelivery history independent of the local keyboard.
+    private var local = ScreenshotPressGroup()
+    private var universalControl = ScreenshotPressGroup()
+    var isEmpty: Bool { local.isEmpty && universalControl.isEmpty }
+
+    mutating func releaseNeutralKeys(_ down: Set<UInt16>) { local.releaseNeutralKeys(down) }
+    mutating func discardRevokedSources() { universalControl.discardRevokedSources() }
+
+    mutating func handle(key: UInt16, evidence: InputOriginEvidence, source: SourceWorkToken?,
+                         isDown: Bool, isRepeat: Bool, allowsCapture: Bool, timestamp: UInt64 = 0) -> ScreenshotDecision {
+        if let source {
+            return universalControl.handle(key: key, evidence: evidence, source: source, isDown: isDown,
+                                           isRepeat: isRepeat, allowsCapture: allowsCapture, timestamp: timestamp)
+        }
+        return local.handle(key: key, evidence: evidence, source: nil, isDown: isDown,
+                            isRepeat: isRepeat, allowsCapture: allowsCapture, timestamp: timestamp)
+    }
+}
+
+private struct ScreenshotPressGroup {
     private struct Press {
         let key: UInt16
         let processID: Int32
@@ -140,6 +161,7 @@ struct NativeScreenshotPresses {
     }
 }
 
+@available(*, deprecated, message: "The current screenshot service does not schedule periodic checks.")
 public enum ScreenshotCheckSchedule {
     public static let interval: TimeInterval = 30 * 24 * 60 * 60
     public static func delay(lastCheck: Date?, now: Date) -> TimeInterval {

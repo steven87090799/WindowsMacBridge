@@ -10,3 +10,5 @@ Tools/HIDBackend/SDK
 Tools/HIDBackend/.build/
 Tools/HIDBackend/.swiftpm/
 Tools/HIDBackend/SDKOverride
+Tools/HIDBackend/.SDK.wmb-link
+Tools/HIDBackend/.SDKOverride.wmb-link

@@ -66,7 +66,6 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
     private let authorization: (@MainActor @Sendable (ApplicationContext) -> Bool)?
     private let clock: @Sendable () -> Double
     private let systemOpener: (any SystemApplicationOpening)?
-    private let terminalSelection: (@Sendable (Int32) async -> TerminalSelectionState)?
     private let terminalKeyEmitter: (@MainActor @Sendable (UInt16, Modifiers, ApplicationContext) -> Bool)?
     private let keyEmitter: (@MainActor @Sendable (UInt16, Modifiers, ApplicationContext) -> Bool)?
     private let finderPasteboard: @MainActor @Sendable () -> NSPasteboard
@@ -102,7 +101,8 @@ public final class ShortcutActionDispatcher: @unchecked Sendable {
                 finderSelection: (@Sendable () -> [URL])? = nil,
                 textFocus: (@Sendable (Int32) async -> Bool)? = nil) {
         self.marker = marker; self.authorization = authorization; self.clock = clock; self.systemOpener = systemOpener
-        self.terminalSelection = terminalSelection; self.terminalKeyEmitter = terminalKeyEmitter
+        // Keep the legacy initializer argument source-compatible without retaining an unused closure.
+        self.terminalKeyEmitter = terminalKeyEmitter
         self.keyEmitter = keyEmitter; self.finderPasteboard = finderPasteboard; self.finderFocus = finderFocus
         self.textFocus = textFocus
         self.finderSelection = finderSelection
