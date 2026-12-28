@@ -1,5 +1,7 @@
 # WindowsMacBridge build 52：Terminal Ctrl+C 依選取狀態執行
 
+> 歷史規格已由 [fca8408](https://github.com/steven87090799/WindowsMacBridge/commit/fca84086ca08bc9b6f657581844b8909cfb85d1c) 取代。現行 Terminal 的 Ctrl+C 一律複製，不查選取狀態。Ctrl+Shift+C 才會送出中斷。詳見[使用指南](../Resources/UserGuide.md)。
+
 > 文中標示的本機檔案屬於當時的驗證紀錄，未隨 GitHub 倉庫提供。
 
 依使用者後續明確選擇，Terminal 的 Ctrl+C 改採 Windows Terminal 的條件式語意，取代 build 51 的固定複製。此前的 [build 51 報告](ResourceThumbnailWindows-2026-10-16.md) 保留為歷史快照。

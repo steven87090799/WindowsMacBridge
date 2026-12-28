@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -12,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 APP = '/Applications/WindowsMacBridge.app'
 
 
+@unittest.skipUnless(sys.platform == 'darwin', 'Requires macOS CoreFoundation')
 class RecoveryHelperTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

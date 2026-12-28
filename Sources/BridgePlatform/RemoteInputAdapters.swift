@@ -61,6 +61,7 @@ public enum RemoteAdapterCatalog {
         let candidates: [String: RemoteTransport] = [
             "com.microsoft.rdc.macos": .microsoftRemoteDesktop, "com.p5sys.jump.mac.viewer": .jumpDesktop,
             "com.p5sys.jump.mac.viewer.web": .jumpDesktop, "com.anydesk.AnyDesk": .anyDesk,
+            "com.philandro.anydesk": .anyDesk,
             "com.teamviewer.TeamViewer": .teamViewer, "tv.parsec.www": .parsec,
             "com.carriez.RustDesk": .rustDesk, "com.nomachine.nxdock": .noMachine,
             "com.realvnc.vncviewer": .vnc]

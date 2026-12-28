@@ -189,7 +189,12 @@ extern "C" size_t wmb_plan_state_transition(const WMBHIDState* previous, const W
         common.modifiers = previous->modifiers; common.fn = previous->fn;
         reports[0] = common;
     }
-    if (!retained) reports[1] = {};
+    if (!retained) {
+        // Release only outgoing modifiers before pressing the incoming ones.
+        reports[1] = {};
+        reports[1].modifiers = previous->modifiers & next->modifiers;
+        reports[1].fn = previous->fn && next->fn;
+    }
     reports[count - 1] = *next;
     return count;
 }

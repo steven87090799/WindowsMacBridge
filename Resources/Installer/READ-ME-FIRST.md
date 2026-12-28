@@ -19,7 +19,7 @@
 
 ## 開發者停止與移除
 
-從選單列暫停或正常結束。要移除本 App 的背景元件，請使用進階面板的移除功能。依畫面區分完成、未安裝、取消、拒絕、已回復、仍待清理。若提示待清理，保留資料並依提示重試移除。正常移除保留主 App、設定和共用官方 Driver／服務。原始碼中的舊 `.command` 檔案屬於歷史流程，現在的單一 App 安裝從進階面板操作。
+從選單列暫停或正常結束。要移除本 App 的背景元件，請使用進階面板的移除功能。依畫面區分完成、未安裝、取消、拒絕、已回復、仍待清理。若提示待清理，保留資料並依提示重試移除。正常移除保留主 App、使用者設定、共用官方 Driver 與 VirtualHIDService。安裝器也會保留 `/Library/Application Support/WindowsMacBridge/PreviousApplication.*` 下由 root 擁有的舊版 App 備份，正常更新時最多保留兩份可辨識的備份。原始碼中的舊 `.command` 檔案屬於歷史流程，現在的單一 App 安裝從進階面板操作。
 
 root launchd 只執行 root-owned 的同簽章 WindowsMacBridge 副本與 `--hid-service`，不執行可被使用者取代的 Applications 路徑。舊 HIDHelper launchd／Mach label 只保留作內部相容，並非另一個權限 App 身分。更新時保存、還原舊版 Helper 或新版 runtime，成功才移除舊 Helper App。
 

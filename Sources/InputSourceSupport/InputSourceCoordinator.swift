@@ -166,8 +166,9 @@ public struct InputSourceStatus: Equatable, Sendable {
         result.issue = issue ?? hotkeyIssue ?? (controller.isEnabled ? controller.issueDescription : nil)
         result.debounceMilliseconds = AppSettings.debounceMilliseconds
         result.startupDelayMilliseconds = AppSettings.startupDelayMilliseconds
-        result.loginStatus = LoginItemManager.statusDescription
-        result.loginRegistered = LoginItemManager.isRegistered
+        let login = LoginItemManager.snapshot
+        result.loginStatus = login.description
+        result.loginRegistered = login.state != .off
         result.loginIssue = loginIssue
         result.detectionPaused = controller.isDetectionPaused
         result.detectionPauseUntil = controller.detectionPauseUntil

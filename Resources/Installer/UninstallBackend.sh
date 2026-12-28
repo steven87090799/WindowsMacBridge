@@ -129,6 +129,7 @@ bridge_running="$(bridge_service_state "$bridge_label")" || exit 22
 [[ "$bridge_count" -gt 0 ]] || exit 20
 
 bridge_finish_removal() {
+    local status=$?
     trap - EXIT
     if [[ -f "$bridge_pending/committed" ]]; then
         bridge_cleanup_removal || exit 25
@@ -136,6 +137,7 @@ bridge_finish_removal() {
     fi
     if [[ -f "$bridge_pending/prepared" ]]; then bridge_restore_removal || exit 24; fi
     bridge_cleanup_removal || exit 24
+    if [[ "$status" == 22 ]]; then exit 22; fi
     exit 23
 }
 /bin/mkdir -m 700 "$bridge_pending" || exit 22

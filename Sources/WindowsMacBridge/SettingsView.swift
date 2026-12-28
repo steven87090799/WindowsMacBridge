@@ -261,7 +261,7 @@ struct SettingsView: View {
                         }
                         .disabled(controller.removalInProgress || !controller.distributionSupportsSetup)
                         explanation(controller.distributionSupportsSetup
-                            ? "安裝需要管理員驗證。移除只處理 WindowsMacBridge，保留共用 Driver 與 Karabiner。"
+                            ? "安裝需要管理員驗證。移除只處理本 App 背景元件，保留共用 Driver、服務、Karabiner、舊版 App 備份與使用者設定。"
                             : "此版本無法安裝、復原或移除進階背景元件。請使用指定發行者簽署並經 Apple 公證的完整正式版。")
                         if controller.settings.usesHID {
                             if let notice = controller.driverApprovalNotice { Text(notice).font(.caption).foregroundStyle(.secondary) }

@@ -1,5 +1,7 @@
 # Final production review — 2026-10-03 (revision 3: 2026-10-04)
 
+> Historical snapshot. [5ec5757](https://github.com/steven87090799/WindowsMacBridge/commit/5ec5757227c59fca8e7bf34ae3d485340ab2d881) subsequently moved the screenshot tap to the dedicated `WindowsMacBridge.ScreenshotKeys` thread (WMB-36). Latency still requires measurement.
+
 | Item | Value |
 |---|---|
 | Repository | https://github.com/steven87090799/WindowsMacBridge |

@@ -3,6 +3,7 @@ public enum InputBackend: String, Codable, CaseIterable, Sendable {
     public var title: String { self == .deviceHID ? "裝置 HID 後端（需要 helper）" : "CGEventTap 快捷鍵" }
 }
 
+@available(*, deprecated, message: "Legacy ownership model. Use RuntimePolicySnapshot and the active HID lease.")
 public enum KeyboardOwnership {
     public enum Owner: Sendable { case hid, eventTap, native }
     /// There is no reliable device ID in a public session EventTap. Never run a blind hybrid.

@@ -17,6 +17,8 @@
 
 ## 六項一般設定
 
+新安裝預設開啟輸入法快捷鍵、Alt+F4 與 Finder 的 Shift+Delete 確認操作。升級會保留已儲存的選擇。舊設定缺少其中一項時，該項保持關閉，避免升級後突然接管原本的按鍵。Shift+Delete 仍需在 Finder 確認。
+
 | 項目 | 新安裝預設／操作 |
 |---|---|
 | Windows 模式總開關 | 開；統一控制 Windows 快捷鍵、Fn／Ctrl 交換、Finder 加強與截圖自動複製。關閉時暫停這些功能、保留子項設定。快捷鍵含複製、貼上、復原、儲存、分頁與文字導覽；Alt+Tab 使用 macOS 原生 App 切換器，同一 App 的多個視窗合併顯示。唯音守護與登入啟動各自獨立。 |
@@ -30,7 +32,7 @@
 
 唯音守護與切換熱鍵預設關閉，關閉守護時保留原輸入來源。開啟守護後預設維持唯音繁體；如需英文，用 App 的 ABC 按鈕或切換快捷鍵明確選擇，這個目標會保存。系統或其他程式改變輸入來源不會更改守護目標；喚醒及解除暫停後會恢復目標。自訂 App／來源／裝置與明確關閉的功能設定保留；損壞設定安全停用，不覆寫原資料。
 
-Option+E 開啟 Finder、Option+L 鎖定；選用的 Win+R／I／Tab 使用 Option+R／I／Tab。Alt+Tab／F4 使用 Command+Tab／F4，瀏覽器與 Finder 的 Alt+左右鍵使用 Command+左右鍵。Ctrl+C／V 等仍轉成原生 ⌘C／V；⌘⇧3／4／5 仍是 macOS 截圖鍵。一般模式、HID、預覽與已辨識遠端來源共用此對應。遠端 Windows／VM 原樣通過；未知來源不猜測。
+Option+E 開啟 Finder、Option+L 鎖定；選用的 Win+R／I／Tab 使用 Option+R／I／Tab。Alt+Tab／F4 使用 Command+Tab／F4，瀏覽器與 Finder 的 Alt+左右鍵使用 Command+左右鍵。Ctrl+C／V 等仍轉成原生 ⌘C／V；截圖接管生效時，⌘⇧3／4 會複製圖片並顯示預覽，預設不存檔。關閉接管後交回 macOS。⌘⇧5 一律使用系統截圖工具。一般模式、HID、預覽與已辨識遠端來源共用此對應。遠端 Windows／VM 原樣通過；未知來源不猜測。
 
 Finder 的 Ctrl+Home／End 在文字欄位移到內容開頭／結尾，加入 Shift 可選取；檔案列表使用原生 Home／End 並保留 Shift，不會變成開啟父資料夾或所選項目。Firefox 的 F11 使用原生全螢幕、Ctrl+F5 強制重新載入，Shift+F5 保留 Firefox 效能分析功能。Edge 的 Ctrl+J、Opera 的 Ctrl+H／J／U 與 Vivaldi 的 Ctrl+Shift+D 使用各 App 的原生對應；自訂 App 快捷鍵仍須依個人設定核對。
 
@@ -112,6 +114,6 @@ UC 與 Remote 不是相同來源契約，來源 PID／目標 App 可能缺失；
 
 一般設定 → 展開「進階選項」→ 明確勾選「解鎖進階後端模式」，即可選擇輸入後端。選擇 HID 後會顯示背景元件安裝按鈕、指定鍵盤與 Driver 授權。只有指定發行者簽署、經 Apple 公證的完整正式版可執行管理員操作。開發版即使附有安裝材料也無法提權。若更新中斷且原 App 已不在「應用程式」，請保留備份，從經驗證的完整正式包開啟 App，選「只復原中斷的安裝」。完成後再檢查還原的版本，勿先用另一份 App 覆蓋。若提示需要管理員檢查，請停止重試並保留復原資料。
 
-系統 Driver 的官方名稱是 `.Karabiner-VirtualHIDDevice-Manager`；沒有自己的 Developer／DriverKit 簽署資格不能冒用或改寫該名稱。共用 Driver 不會因為退出一般模式或移除 WindowsMacBridge 的 root runtime 被刪除。切回一般模式先釋放硬件 ownership／關閉 XPC；舊 HID 確認停止之前，兩種後端都不翻譯，最多等 3 秒。只有背景元件回覆已停止、該連線從未擷取，或背景元件確定已結束，才算釋放；連線中斷或在期限內沒有回覆時，App 不推定鍵盤已釋放：選單顯示「Helper 未確認釋放鍵盤」，確認鍵盤正常後按「恢復／重啟引擎」。定時暫停結束不會自動清除這項警示。緊急暫停組合 Ctrl+Option+Command+P 會立即交還實體鍵盤。HID 斷線／Driver teardown 仍需實機驗收。
+系統 Driver 的官方名稱是 `.Karabiner-VirtualHIDDevice-Manager`；沒有自己的 Developer／DriverKit 簽署資格不能冒用或改寫該名稱。移除背景元件會保留主 App、使用者設定、共用 Driver、VirtualHIDService 和舊版 App 備份。備份由 root 擁有，位於 `/Library/Application Support/WindowsMacBridge/PreviousApplication.*`，正常更新時最多保留兩份可辨識的備份。取消管理員驗證時，App 會在確認鍵盤已釋放且設定仍適用後還原原有 HID 模式與鍵盤範圍。切回一般模式先釋放硬件 ownership／關閉 XPC；舊 HID 確認停止之前，兩種後端都不翻譯，最多等 3 秒。只有背景元件回覆已停止、該連線從未擷取，或背景元件確定已結束，才算釋放；連線中斷或在期限內沒有回覆時，App 不推定鍵盤已釋放：選單顯示「Helper 未確認釋放鍵盤」，確認鍵盤正常後按「恢復／重啟引擎」。定時暫停結束不會自動清除這項警示。緊急暫停組合 Ctrl+Option+Command+P 會立即交還實體鍵盤。HID 斷線／Driver teardown 仍需實機驗收。
 
 暫停可用選單列；暫停與正常退出會取消輸入輔助及未完成截圖。短期按鍵診斷預設關閉，手動開啟後 5 分鐘到期，記錄規則與事件時間。

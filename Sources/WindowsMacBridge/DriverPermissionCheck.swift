@@ -32,13 +32,21 @@ enum DriverPermissionCheck {
                 try? await Task.sleep(for: .milliseconds(20))
             }
             if process.isRunning {
-                process.terminate()
-                let grace = clock.now + .milliseconds(150)
-                while process.isRunning && clock.now < grace { usleep(10_000) }
-                if process.isRunning { _ = kill(process.processIdentifier, SIGKILL) }
-                // Foundation owns the child until exit. Never block a host task on waitUntilExit.
-                let limit = clock.now + .milliseconds(200)
-                while process.isRunning && clock.now < limit { usleep(10_000) }
+                // The worker may already be cancelled. Keep cleanup sleeps cancellable
+                // independently so cancellation cannot turn them into a busy loop.
+                await Task.detached(priority: .utility) {
+                    guard process.isRunning else { return }
+                    process.terminate()
+                    let grace = clock.now + .milliseconds(150)
+                    while process.isRunning && clock.now < grace {
+                        try? await Task.sleep(for: .milliseconds(10))
+                    }
+                    if process.isRunning { _ = kill(process.processIdentifier, SIGKILL) }
+                    let limit = clock.now + .milliseconds(200)
+                    while process.isRunning && clock.now < limit {
+                        try? await Task.sleep(for: .milliseconds(10))
+                    }
+                }.value
                 return nil
             }
             guard !Task.isCancelled, eof, process.terminationStatus == 0, data.count <= 16_384,

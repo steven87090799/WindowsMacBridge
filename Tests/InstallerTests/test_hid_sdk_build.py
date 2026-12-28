@@ -75,6 +75,62 @@ cp "$WMB_TEST_CURL_DOWNLOAD" "${@: -1}"
             self.assertEqual(archive.read_bytes(),download.read_bytes())
             self.assertTrue((root/'Tools/HIDBackend/SDK/include').is_dir())
 
+    def test_switching_home_requires_a_managed_link_and_checks_both_links_first(self):
+        with tempfile.TemporaryDirectory(prefix='wmb-sdk-home-') as directory:
+            root = Path(directory)
+            package = root/'checkout'; package.mkdir()
+            sdk, override = package/'SDK', package/'SDKOverride'
+            adapter = root/'adapter.py'; adapter.write_bytes(b'fixture')
+            suffix = Path('Library/Caches/WindowsMacBridge/HIDSDK') / ('a' * 40)
+            first, second, foreign = (root/name/suffix for name in ('first', 'second', 'foreign'))
+
+            def prepare(cache, success=True):
+                cache.mkdir(parents=True, exist_ok=True)
+                with tempfile.TemporaryDirectory(dir=cache) as stage:
+                    for name in ('source', 'bounded-include'):
+                        (Path(stage)/name).mkdir()
+                    result = subprocess.run(['python3', str(ROOT/'scripts/publish-hid-sdk.py'),
+                                             stage, str(cache), str(package), str(adapter)],
+                                            capture_output=True, text=True)
+                if success:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    for link in (sdk, override):
+                        self.assertEqual(Path(os.readlink(link)).parent, cache)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('points elsewhere', result.stderr)
+
+            # A matching revision in an unrelated HOME is not evidence of ownership.
+            keep = foreign/'source/include/keep.h'
+            keep.parent.mkdir(parents=True); keep.write_bytes(b'foreign')
+            sdk.symlink_to(foreign/'source')
+            prepare(first, success=False)
+            self.assertEqual(os.readlink(sdk), str(foreign/'source'))
+            self.assertEqual(keep.read_bytes(), b'foreign')
+            self.assertFalse(override.is_symlink())
+            sdk.unlink()
+
+            # A legacy link into a removed HOME remains recoverable.
+            sdk.symlink_to(root/'gone'/suffix/'source')
+            prepare(first)
+            prepare(second)
+            prepare(first)
+            shutil.rmtree(root/'first')
+            prepare(second)
+
+            # Replacing either link invalidates its previously recorded identity.
+            sdk.unlink(); sdk.symlink_to(foreign/'source')
+            prepare(first, success=False)
+            self.assertEqual(os.readlink(sdk), str(foreign/'source'))
+            self.assertEqual(keep.read_bytes(), b'foreign')
+            sdk.unlink()
+            prepare(second)
+            original = os.readlink(sdk)
+            override.unlink(); override.symlink_to(foreign/'bounded-include')
+            prepare(first, success=False)
+            self.assertEqual(os.readlink(sdk), original)
+            self.assertEqual(os.readlink(override), str(foreign/'bounded-include'))
+
     def test_another_checkout_can_read_the_previous_sdk_until_publication(self):
         with tempfile.TemporaryDirectory(prefix='wmb-sdk-publish-') as directory:
             root = Path(directory)

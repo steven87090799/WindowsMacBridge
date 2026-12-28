@@ -77,6 +77,9 @@ struct ReleasePolicyRegressionTests {
     }
     @Test func imageBudgetsRejectOverflowLargeDimensionsAndDeepPixels() {
         #expect(ImageMemoryBudget.allows(width: 3840, height: 2160, bytesPerPixel: 4))
+        #expect(ImageMemoryBudget.allows(width: 6000, height: 6000, bytesPerPixel: 4))
+        // 36,000,001 pixels. Both dimensions and the decoded byte count are in bounds.
+        #expect(!ImageMemoryBudget.allows(width: 3617, height: 9953, bytesPerPixel: 4))
         #expect(!ImageMemoryBudget.allows(width: .max, height: .max, bytesPerPixel: 4))
         #expect(!ImageMemoryBudget.allows(width: 20000, height: 10, bytesPerPixel: 4))
         #expect(!ImageMemoryBudget.allows(width: 8000, height: 8000, bytesPerPixel: 4))

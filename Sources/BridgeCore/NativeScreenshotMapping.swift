@@ -1,6 +1,5 @@
-/// Screenshot chords are App-independent. Rewrite within the original native
-/// input route before WindowServer handles shortcuts; never open a source App or
-/// write its clipboard. A receiving Bridge sees a native chord, not Win+Shift+S.
+/// Legacy mapping retained for source compatibility. See ScreenshotKeyListener for live input.
+@available(*, deprecated, message: "Not used by the current screenshot pipeline.")
 public struct NativeScreenshotMapping: Sendable {
     public struct Output: Equatable, Sendable {
         public var key: UInt16

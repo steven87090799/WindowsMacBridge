@@ -1,6 +1,6 @@
 import Foundation
 
-/// Fixed IPC ingress. Only the first accepted entry schedules a drain, regardless of producer rate.
+/// Legacy bounded queue. The App does not use this for shortcut dispatch.
 public final class BoundedActionInbox: @unchecked Sendable {
     public struct Entry: Sendable {
         public let action: ShortcutAction
@@ -15,13 +15,23 @@ public final class BoundedActionInbox: @unchecked Sendable {
     private var head = 0, tail = 0, count = 0
     private var scheduled = false
     public init() {}
+    public enum EnqueueResult: Equatable, Sendable {
+        case scheduleDrain, queued, dropped
+    }
+
+    /// The legacy Boolean reports whether to schedule a drain, not acceptance.
+    @available(*, deprecated, message: "Use enqueue(_:) to distinguish an existing drain from a dropped entry.")
     public func offer(_ entry: Entry) -> Bool {
-        guard lock.try() else { return false }
+        enqueue(entry) == .scheduleDrain
+    }
+
+    public func enqueue(_ entry: Entry) -> EnqueueResult {
+        guard lock.try() else { return .dropped }
         defer { lock.unlock() }
-        guard count < entries.count else { return false }
+        guard count < entries.count else { return .dropped }
         entries[tail] = entry; tail = (tail + 1) % entries.count; count += 1
-        guard !scheduled else { return false }
-        scheduled = true; return true
+        guard !scheduled else { return .queued }
+        scheduled = true; return .scheduleDrain
     }
     public func pop() -> Entry? {
         lock.lock(); defer { lock.unlock() }
